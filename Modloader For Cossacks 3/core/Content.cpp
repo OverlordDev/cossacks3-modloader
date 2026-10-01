@@ -36,8 +36,22 @@ namespace
         int id = -1;
     };
 
+    // unit { ..., model = { file = "models/x.glb", playercolor = true, scale = 1, texture_size = 512, image = "..." } }
+    struct UnitModel
+    {
+        std::string file, image; // внутри мода
+        bool playerColor = false;
+        bool directFrames = false; // frames = "direct": обычный кватернион кадров (аварийный переключатель)
+        bool keepChildren = false; // оставить присоединённые части родителя (лошадь, колёса) — по умолчанию гасим
+        double scale = 1.0;
+        unsigned maxTexture = 0; // 0 — 512 (у юнитов игры 512x512)
+    };
+
     struct UnitDef
     {
+        bool dropChildren = false; // выставляет генерация: у родителя есть присоединённые части, а у юнита своя модель
+        UnitModel model;
+        std::filesystem::path modDir;
         std::string mod, sid, from;
         std::vector<std::string> nations;
         int cellX = -1, cellY = -1;
@@ -64,6 +78,9 @@ namespace
         std::string mod, file, osm, texture, image; // file/image — внутри мода; osm/texture — пути в игре
         std::filesystem::path modDir;
         bool playerColor = false;
+        unsigned maxTexture = 0; // предел стороны текстуры модели (0 — по умолчанию)
+        bool family = true;      // прятать части здания, которых нет в .glb
+        bool directFrames = false; // frames = "direct" — см. ModelConvert::SetDirectFrames
     };
     std::vector<ModelDef> g_models;
 
@@ -264,6 +281,15 @@ namespace
                 lua_getfield(L, t, "playercolor");
                 m.playerColor = lua_toboolean(L, -1);
                 lua_pop(L, 1);
+                lua_getfield(L, t, "texture_size");
+                if (lua_isnumber(L, -1))
+                    m.maxTexture = static_cast<unsigned>(lua_tointeger(L, -1));
+                lua_pop(L, 1);
+                lua_getfield(L, t, "family");
+                if (!lua_isnil(L, -1))
+                    m.family = lua_toboolean(L, -1) != 0;
+                lua_pop(L, 1);
+                m.directFrames = FieldString(L, t, "frames") == "direct";
                 auto inside = [](const std::string& p) { return !p.empty() && p.find("..") == std::string::npos && p.find(':') == std::string::npos; };
                 if (!inside(m.file) || !inside(m.osm) || (!m.texture.empty() && !inside(m.texture)) || (!m.image.empty() && !inside(m.image)))
                     LOG_ERROR("[content] %s/model '%s': file = \"models/x.glb\" and osm = \"data/actors/....osm\" are required",
@@ -338,6 +364,36 @@ namespace
                     u.cellX = static_cast<int>(luaL_optinteger(L, -2, -1));
                     u.cellY = static_cast<int>(luaL_optinteger(L, -1, -1));
                     lua_pop(L, 2);
+                }
+                lua_pop(L, 1);
+                u.modDir = mod.dir;
+                lua_getfield(L, t, "model");
+                if (lua_istable(L, -1))
+                {
+                    int mt = lua_gettop(L);
+                    u.model.file = FieldString(L, mt, "file");
+                    u.model.image = FieldString(L, mt, "image");
+                    lua_getfield(L, mt, "playercolor");
+                    u.model.playerColor = lua_toboolean(L, -1) != 0;
+                    lua_pop(L, 1);
+                    u.model.directFrames = FieldString(L, mt, "frames") == "direct";
+                    lua_getfield(L, mt, "children");
+                    u.model.keepChildren = lua_toboolean(L, -1) != 0;
+                    lua_pop(L, 1);
+                    lua_getfield(L, mt, "scale");
+                    if (lua_isnumber(L, -1) && lua_tonumber(L, -1) > 0)
+                        u.model.scale = lua_tonumber(L, -1);
+                    lua_pop(L, 1);
+                    lua_getfield(L, mt, "texture_size");
+                    if (lua_isnumber(L, -1))
+                        u.model.maxTexture = static_cast<unsigned>(lua_tointeger(L, -1));
+                    lua_pop(L, 1);
+                    auto inside = [](const std::string& q) { return q.find("..") == std::string::npos && q.find(':') == std::string::npos; };
+                    if (u.model.file.empty() || !inside(u.model.file) || !inside(u.model.image))
+                    {
+                        LOG_ERROR("[content] %s: model = { file = \"models/x.glb\" } is required (path inside the mod)", who.c_str());
+                        u.model = UnitModel();
+                    }
                 }
                 lua_pop(L, 1);
                 u.actor = FieldString(L, t, "actor");
@@ -464,6 +520,22 @@ namespace
         return {};
     }
 
+    // В секции ("autochildrenproperty : section.begin ... section.end") первое "Enabled = True" -> False.
+    // Дописать "Enabled = False" в начало секции нельзя: значение ниже перекрывает его.
+    std::string DisableSection(const std::string& text, const std::string& section)
+    {
+        size_t b = text.find(section + " : section.begin");
+        if (b == std::string::npos)
+            return text;
+        size_t e = text.find("section.end", b);
+        size_t at = text.find("Enabled = True", b);
+        if (at == std::string::npos || (e != std::string::npos && at > e))
+            return text;
+        std::string out = text;
+        out.replace(at, 14, "Enabled = False");
+        return out;
+    }
+
     // Секция hud.mat с материалом name ("section.begin ... section.end").
     std::string MaterialSection(const std::string& text, const std::string& name)
     {
@@ -488,6 +560,161 @@ namespace
         if (b == std::string::npos || e == std::string::npos)
             return {};
         return text.substr(b, e + 11 - b);
+    }
+
+
+    // ---------- модели со скелетом: общие помощники ----------
+
+    // Ключ файла игры: нижний регистр, обратные слэши, без ведущего ".\".
+    std::string GameKey(std::string p)
+    {
+        for (char& c : p)
+            c = c == '/' ? '\\' : static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        while (p.rfind(".\\", 0) == 0)
+            p.erase(0, 2);
+        return p;
+    }
+
+    std::string TrimBoth(std::string v)
+    {
+        v.erase(0, v.find_first_not_of(" \t\r"));
+        v.erase(v.find_last_not_of(" \t\r") + 1);
+        return v;
+    }
+
+    // actors.lib: путь к .actor по имени актёра ("LODActorName = x" и рядом "LODActorFileName = ..."). Пусто — нет.
+    std::string ActorFileOf(const std::string& actorsLib, const std::string& name)
+    {
+        std::istringstream in(actorsLib);
+        std::string line;
+        bool match = false;
+        int guard = 0;
+        while (std::getline(in, line))
+        {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos)
+                continue;
+            std::string k = TrimBoth(line.substr(0, eq)), v = TrimBoth(line.substr(eq + 1));
+            if (k == "LODActorName")
+            {
+                match = Lower(v) == Lower(name);
+                guard = 0;
+            }
+            else if (match && k == "LODActorFileName")
+                return v;
+            else if (match && ++guard > 4)
+                match = false;
+        }
+        return {};
+    }
+
+    // Шейдер юнита под число костей (MODEL_FORMATS.md §5): наименьший, у которого костей не меньше.
+    int ShaderForBones(int bones)
+    {
+        static const int cap[] = { 1, 3, 5, 16, 18, 20, 22, 24, 27, 42 };
+        static const int id[] = { 26, 27, 28, 16, 17, 18, 19, 20, 21, 22 };
+        for (int i = 0; i < 10; ++i)
+            if (bones <= cap[i])
+                return id[i];
+        return 22;
+    }
+
+    // Значение ключа "   Key = value" заменить на новое во всех строках с этим ключом (если ключа нет — как было).
+    std::string SetPropValue(const std::string& text, const std::string& key, const std::string& value)
+    {
+        std::string out;
+        std::istringstream in(text);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            std::string body = line;
+            if (!body.empty() && body.back() == '\r')
+                body.pop_back();
+            size_t eq = body.find('=');
+            if (eq != std::string::npos && TrimBoth(body.substr(0, eq)) == key)
+                body = body.substr(0, body.find_first_not_of(" \t")) + key + " = " + value;
+            out += body + "\r\n";
+        }
+        return out;
+    }
+
+    // Строка списка объектов (*.objects) с файлом свойств <file> (например "ukrcen.prop"). Пусто — нет.
+    std::string FindObjectsLine(const std::string& objects, const std::string& file)
+    {
+        std::istringstream in(objects);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            if (Lower(line).find("propertiesfilename") == std::string::npos)
+                continue;
+            size_t eq = line.find('=');
+            if (eq == std::string::npos)
+                continue;
+            std::string p = TrimBoth(line.substr(eq + 1));
+            size_t sl = p.find_last_of("/\\");
+            if (Lower(sl == std::string::npos ? p : p.substr(sl + 1)) == Lower(file))
+            {
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                return line;
+            }
+        }
+        return {};
+    }
+
+    // Запасной шаблон .prop анимированной части здания (data/objects/buildings/attach/eurmilanim.prop игры,
+    // сборка 2.2.3): если файла игры нет, берём этот.
+    const char* const kAnimPropTemplate = R"PROP({refurl=.\data\objects\ref\refbuildingattach.prop}
+
+mainproperty : section.begin {refurl=.\data\objects\ref\refbuildingattach.prop; refkey=mainproperty}
+   CustomName = eurmilanim
+   BaseName = eurmilanim
+section.end
+
+actorproperty : section.begin {refurl=.\data\objects\ref\refbuildingattach.prop; refkey=actorproperty}
+   LODActorName = eurmilanim
+   DefaultMeshName = eurmilanim.mesh
+   UseableMeshes : struct.begin
+      [0] = True
+   struct.end
+section.end
+
+materialproperty : section.begin {refurl=.\data\objects\ref\refbuildingattach.prop; refkey=materialproperty}
+   Mesh[0].DefaultMaterialName = eurmil
+   Mesh[0].UseableMaterials[0] = eurmil
+   Mesh[0].UseSeasonMaterial = True
+   Mesh[0].UseableSummerMaterials[0] = eurmil
+   Mesh[0].UseableWinterMaterials[0] = eurmilw
+section.end
+
+frameanimationproperty : section.begin {refurl=.\data\objects\ref\refbuildingattach.prop; refkey=frameanimationproperty}
+   Enabled = True
+   Static = True
+   ClassName = FrameAnimationProperty
+   DefaultFrameAnimationName = idle
+   DefaultFrameAnimationMode = aamLoop
+   FrameAnimationSynchronizeOption = fasoNone
+   FrameAnimationSwitchChildren = False
+   DefaultFrameAnimationCycles =
+   FrameAnimationCyclesLibName =
+   RandomOffsetFrameAnimationCycles = acsaDefault
+   RandomOffsetFrameAnimation = acsaDefault
+section.end
+
+designproperty : section.begin {refurl=.\data\objects\ref\refbuildingattach.prop; refkey=designproperty}
+   Enabled = True
+   Static = True
+   ClassName = DesignProperty
+   VisibleAtDesignTime = True
+section.end
+)PROP";
+
+    std::string ClipList(const std::vector<ModelConvert::Clip>& clips)
+    {
+        std::string s;
+        for (const ModelConvert::Clip& c : clips)
+            s += (s.empty() ? "" : ", ") + c.name + " " + std::to_string(c.first) + ".." + std::to_string(c.last);
+        return s;
     }
 
     void AddNames(const std::string& key, const Names& names)
@@ -527,8 +754,7 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
         };
         std::string who = m.mod + "/model '" + m.file + "'";
         std::string glb, osm, error;
-        std::vector<std::string> images; // картинки материалов .glb (несколько — атлас)
-        int uvOutside = 0;
+        ModelConvert::Atlas atlas; // текстура модели: куски картинок материалов
         ModelConvert::Stats st;
         if (!readMod(m.file, &glb))
         {
@@ -541,8 +767,15 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
         if (base.size() > 4 && Lower(base.substr(base.size() - 4)) == ".osm")
             base.resize(base.size() - 4);
         bool any = false;
+        std::set<std::string> made; // что мод дал сам — остальное семейство прячем
+        std::vector<std::string> animParts; // "anim"/"anim2": анимированные части — делаем .oss, а не .osm
         for (const std::string& part : ModelConvert::GlbParts(glb))
         {
+            if (part == "anim" || part == "anim2")
+            {
+                animParts.push_back(part);
+                continue;
+            }
             // Пристройка (леса, лестница, обломки) — отдельный объект игры <имя>a в подпапке attach/:
             // attach -> attach/<имя>a.osm, stage2a -> attach/<имя>2a.osm, death1a -> attach/<имя>_death1a.osm.
             size_t slash = base.find_last_of("/\\");
@@ -555,34 +788,278 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
             std::string out = part.empty() ? m.osm
                             : attach ? dir + "attach/" + name + suffix + "a.osm"
                             : base + suffix + ".osm";
-            std::vector<std::string> partImages;
-            if (!ModelConvert::GlbToOsm(glb, part, &osm, &partImages, &st, &error))
+            ModelConvert::Atlas partAtlas;
+            if (!ModelConvert::GlbToOsm(glb, part, &osm, &partAtlas, m.maxTexture, &st, &error))
             {
                 LOG_ERROR("[content] %s: %s", who.c_str(), error.c_str());
                 continue;
             }
-            if (images.empty())
-                images = std::move(partImages); // раскладка атласа одна на весь файл
-            uvOutside += st.uvOutside;
+            if (atlas.images.empty())
+                atlas = std::move(partAtlas); // раскладка одна на весь файл
+            made.insert(key(out));
             r.files.push_back({ key(out), m.mod, std::move(osm) });
             any = true;
             LOG_INFO("[content] model %s%s -> %s: %d vertices, %d triangles, %d mesh(es)", who.c_str(),
                      part.empty() ? "" : (" [" + part + "]").c_str(), out.c_str(), st.verts, st.tris, st.meshes);
         }
-        if (!any)
+        // ---- анимированные части: <здание>anim / <здание>anim2 ----
+        // Отдельный объект игры со своим .oss (кости) и .aaf с клипом idle в цикле; скрипт building.inc цепляет его
+        // к зданию по имени (GetGameObjectMyLODActorName + 'anim'). Если у здания в игре уже есть такой объект,
+        // подменяем его файлы; если нет — заводим объект целиком (.prop, .actor, записи в списках).
+        std::set<std::string> animMade;
+        auto makeAnim = [&](const std::string& part) -> bool {
+            size_t slash = base.find_last_of("/\\");
+            std::string dir = slash == std::string::npos ? std::string() : base.substr(0, slash + 1);
+            std::string name = Lower(base.substr(slash == std::string::npos ? 0 : slash + 1));
+            std::string obj = name + part; // ukrcenanim / ukrcenanim2
+            std::string aerr;
+            std::string oss;
+            std::vector<ModelConvert::Clip> clips;
+            std::vector<std::string> notes;
+            ModelConvert::SkelStats sst;
+            ModelConvert::Atlas animAtlas;
+            ModelConvert::SetDirectFrames(m.directFrames);
+            bool convertedOk = ModelConvert::GlbToOss(glb, part, &oss, &clips, &animAtlas, m.maxTexture, 1.0f, &sst, &notes, &aerr);
+            ModelConvert::SetDirectFrames(false);
+            if (!convertedOk)
+            {
+                LOG_ERROR("[content] %s [%s]: %s", who.c_str(), part.c_str(), aerr.c_str());
+                return false;
+            }
+            for (const std::string& n : notes)
+                LOG_WARN("[content] %s [%s]: %s", who.c_str(), part.c_str(), n.c_str());
+            if (atlas.images.empty())
+                atlas = std::move(animAtlas); // glb без статичных частей: раскладка текстуры — по анимированной
+            bool hasIdle = false;
+            for (const ModelConvert::Clip& c : clips)
+                hasIdle = hasIdle || c.name == "idle";
+            if (!hasIdle && !clips.empty())
+                clips.push_back({ "idle", clips.front().first, clips.front().last }); // игра играет клип idle
+            std::string aaf = ModelConvert::ClipsToAaf(clips);
+
+            const std::string kActorsLib = "data\\actors\\actors.lib";
+            std::string actorsLib = readBase(kActorsLib);
+            std::string existing = ActorFileOf(actorsLib, obj);
+            int shader = ShaderForBones(sst.bones);
+            if (!existing.empty())
+            {
+                // У здания в игре уже есть такая часть (мельница, башня...): кладём свои файлы по её путям.
+                std::string actorText = readBase(GameKey(existing));
+                std::string ossPath = PropValue(actorText, "LODList.Items[0].MeshObjects.LoadFromFile");
+                std::string aafPath = PropValue(actorText, "Animations.LoadFromFile");
+                if (!ossPath.empty() && !aafPath.empty())
+                {
+                    r.files.push_back({ GameKey(ossPath), m.mod, std::move(oss) });
+                    r.files.push_back({ GameKey(aafPath), m.mod, std::move(aaf) });
+                    if (sst.bones > 27) // шейдер по умолчанию (refunit) — до 27 костей
+                    {
+                        std::string fixed = actorText.find("ShaderLODList.List[0].ShaderID") != std::string::npos
+                                                ? SetPropValue(actorText, "ShaderLODList.List[0].ShaderID", std::to_string(shader))
+                                                : actorText;
+                        if (fixed == actorText)
+                        {
+                            size_t eol = actorText.find('\n');
+                            fixed = actorText.substr(0, eol + 1) + "   ShaderLODList.List[0].ShaderID = " + std::to_string(shader) + "\r\n" +
+                                    actorText.substr(eol + 1);
+                        }
+                        r.files.push_back({ GameKey(existing), m.mod, std::move(fixed) });
+                    }
+                    LOG_INFO("[content] %s [%s]: replaces the game's %s: %d vertices, %d bones, %d frames (%s)", who.c_str(), part.c_str(),
+                             obj.c_str(), sst.verts, sst.bones, sst.frames, ClipList(clips).c_str());
+                    return true;
+                }
+                LOG_WARN("[content] %s [%s]: game's %s has an unexpected .actor layout — creating a new object", who.c_str(), part.c_str(), obj.c_str());
+            }
+
+            // Новый объект целиком.
+            const std::string kBuildingsObjects = "data\\objects\\buildings\\buildings.objects";
+            std::string objects = readBase(kBuildingsObjects);
+            std::string baseLine = FindObjectsLine(objects, name + ".prop");
+            if (baseLine.empty())
+            {
+                LOG_ERROR("[content] %s [%s]: building '%s' is not in buildings.objects — cannot attach an animated part", who.c_str(), part.c_str(), name.c_str());
+                return false;
+            }
+            std::string basePropPath = TrimBoth(baseLine.substr(baseLine.find('=') + 1));
+            std::string baseProp = readBase(GameKey(basePropPath));
+            std::string summer = PropValue(baseProp, "Mesh[0].UseableSummerMaterials[0]");
+            std::string mat = PropValue(baseProp, "Mesh[0].DefaultMaterialName");
+            if (mat.empty())
+                mat = name;
+            if (summer.empty())
+                summer = mat;
+            std::string winter = PropValue(baseProp, "Mesh[0].UseableWinterMaterials[0]");
+            if (winter.empty())
+                winter = summer;
+
+            std::string dotted = ".\\";
+            std::string ossKey = GameKey(dir + "attach/" + obj + ".oss"), actorKey = GameKey(dir + "attach/" + obj + ".actor"),
+                        aafKey = GameKey("data/animations/aaf/" + obj + ".aaf"),
+                        propKey = GameKey("data/objects/buildings/attach/" + obj + ".prop");
+            std::string actorText = "section.begin {refurl=.\\data\\actors\\ref\\refunit.actor}\r\n";
+            if (sst.bones > 27)
+                actorText += "   ShaderLODList.List[0].ShaderID = " + std::to_string(shader) + "\r\n";
+            actorText += "   Animations.LoadFromFile = " + dotted + aafKey + "\r\n" +
+                         "   ActorList.Items : struct.begin\r\n      [0] : struct.begin\r\n" +
+                         "         Name = " + obj + ".mesh\r\n" +
+                         "         LODList.Items[0].MeshObjects.LoadFromFile = " + dotted + ossKey + "\r\n" +
+                         "      struct.end\r\n   struct.end\r\nsection.end\r\n";
+
+            std::string prop = readBase("data\\objects\\buildings\\attach\\eurmilanim.prop");
+            if (prop.empty())
+                prop = kAnimPropTemplate;
+            prop = SetPropValue(prop, "CustomName", obj);
+            prop = SetPropValue(prop, "BaseName", obj);
+            prop = SetPropValue(prop, "LODActorName", obj);
+            prop = SetPropValue(prop, "DefaultMeshName", obj + ".mesh");
+            prop = SetPropValue(prop, "Mesh[0].DefaultMaterialName", mat);
+            prop = SetPropValue(prop, "Mesh[0].UseableMaterials[0]", mat);
+            prop = SetPropValue(prop, "Mesh[0].UseableSummerMaterials[0]", summer);
+            prop = SetPropValue(prop, "Mesh[0].UseableWinterMaterials[0]", winter);
+
+            std::string added = baseLine;
+            size_t at = Lower(added).rfind(name + ".prop");
+            added.replace(at, name.size() + 5, "attach\\" + obj + ".prop");
+
+            r.files.push_back({ ossKey, m.mod, std::move(oss) });
+            r.files.push_back({ aafKey, m.mod, std::move(aaf) });
+            r.files.push_back({ actorKey, m.mod, std::move(actorText) });
+            r.files.push_back({ propKey, m.mod, std::move(prop) });
+            const std::string head = "@@ generated from content.lua\r\n";
+            r.patches.push_back({ kActorsLib, m.mod, head + "@append\r\nsection.begin {refurl=.\\data\\actors\\ref\\refactors.lib; refkey=buildings}\r\n   LODActorName = " +
+                                                            obj + "\r\n   LODActorFileName = " + dotted + actorKey + "\r\nsection.end\r\n\r\n" });
+            r.patches.push_back({ kBuildingsObjects, m.mod, head + InsertAfter(baseLine, added) });
+            LOG_INFO("[content] %s [%s]: new animated part %s attached to '%s': %d vertices, %d bones, %d frames (%s)", who.c_str(), part.c_str(),
+                     obj.c_str(), name.c_str(), sst.verts, sst.bones, sst.frames, ClipList(clips).c_str());
+            return true;
+        };
+        for (const std::string& part : animParts)
+            if (makeAnim(part))
+                animMade.insert(part);
+
+        if (!any && !(animMade.size() && !m.family))
         {
-            LOG_ERROR("[content] %s: no meshes converted", who.c_str());
+            LOG_ERROR("[content] %s: no meshes converted%s", who.c_str(),
+                      animMade.empty() ? "" : " (only animated parts: set family = false to add them to a game building)");
             continue;
         }
-        if (images.size() > 1)
-            LOG_INFO("[content] %s: %zu textures -> one atlas", who.c_str(), images.size());
-        if (uvOutside > 0)
-            LOG_WARN("[content] %s: %d vertices have UV outside 0..1 (tiling) - clamped: with several textures "
-                     "a texture cannot repeat", who.c_str(), uvOutside);
+
+        // ---- остальное семейство здания ----
+        // Здание в игре — это не один меш. Кроме готового вида есть стадии стройки и руины (отдельные
+        // .osm, перечисленные в .actor), леса на каждую стадию (дети autochildrenproperty в .prop,
+        // лежат в attach/) и анимированная деталь <имя>anim / <имя>anim2 — отдельный объект, который
+        // скрипт building.inc цепляет к зданию ПО ИМЕНИ, у любого здания.
+        // Мододел заменил одно здание — значит в игре не должно остаться кусков старого. Всё, чего нет
+        // в .glb, гасим: меши — пустым .osm, anim — своим объектом с выключенным актёром.
+        // Отключается ключом family = false в content.lua.
+        if (m.family)
+        {
+            size_t slash = base.find_last_of("/\\");
+            std::string dir = slash == std::string::npos ? std::string() : base.substr(0, slash + 1);
+            std::string name = base.substr(slash == std::string::npos ? 0 : slash + 1);
+            std::vector<std::string> members;
+            for (const char* s : { "1", "2", "3", "4", "_death1", "_death2" })
+                members.push_back(base + s + ".osm");
+            for (const char* s : { "a", "1a", "2a", "3a", "4a", "_death1a", "_death2a" })
+                members.push_back(dir + "attach/" + name + s + ".osm");
+            int hidden = 0;
+            for (const std::string& member : members)
+            {
+                std::string k = key(member);
+                if (made.count(k) || readBase(k).empty()) // мод дал сам / в игре такого нет
+                    continue;
+                r.files.push_back({ k, m.mod, ModelConvert::EmptyOsm() });
+                ++hidden;
+                LOG_INFO("[content] %s: hiding %s (not in the .glb)", who.c_str(), member.c_str());
+            }
+
+            // anim/anim2: отдельные объекты, модель у них .oss со своей анимацией — пустым мешем не
+            // обойтись, гасим сам объект (actorproperty Enabled = False, как у misc/collision2x2).
+            std::string objects = readBase("data\\objects\\buildings\\buildings.objects");
+            for (const char* suffix : { "anim", "anim2" })
+            {
+                if (animMade.count(suffix))
+                    continue; // свою анимированную часть мод дал — гасить нечего
+                std::string want = Lower(name) + suffix + ".prop";
+                std::istringstream in(objects);
+                std::string line, propPath;
+                while (std::getline(in, line))
+                {
+                    std::string low = Lower(line);
+                    if (low.find("propertiesfilename") == std::string::npos)
+                        continue;
+                    size_t eq = line.find('=');
+                    if (eq == std::string::npos)
+                        continue;
+                    std::string p = line.substr(eq + 1);
+                    while (!p.empty() && (p.back() == '\r' || p.back() == ' ' || p.back() == '\t'))
+                        p.pop_back();
+                    size_t sl = p.find_last_of("/\\");
+                    if (Lower(sl == std::string::npos ? p : p.substr(sl + 1)) == want)
+                    {
+                        propPath = p;
+                        break;
+                    }
+                }
+                if (propPath.empty())
+                    continue;
+                std::string text = readBase(key(propPath));
+                if (text.empty())
+                    continue;
+                // Дописываем Enabled = False сразу после начала секции актёра: значение после refurl
+                // перекрывает унаследованное.
+                size_t at = Lower(text).find("actorproperty : section.begin");
+                size_t eol = at == std::string::npos ? std::string::npos : text.find('\n', at);
+                if (eol == std::string::npos)
+                {
+                    LOG_WARN("[content] %s: cannot disable %s (unexpected .prop layout)", who.c_str(), propPath.c_str());
+                    continue;
+                }
+                const std::string animActorName = PropValue(text, "LODActorName");
+                text.insert(eol + 1, "   Enabled = False\n");
+                r.files.push_back({ key(propPath), m.mod, std::move(text) });
+                // Правка .prop колёса шахты не убрала (проверено в игре 2026-09-30), а скрипты building.inc игра
+                // через файловый слой не читает (патч не строился). Работает лишь подмена файла модели, как у
+                // .osm: кладём вместо родного .oss копию с вырожденным треугольником (кости и кадры целы).
+                {
+                    std::string animActor = ActorFileOf(readBase("data\\actors\\actors.lib"), animActorName);
+                    std::string animOss = animActor.empty() ? std::string()
+                                                            : PropValue(readBase(GameKey(animActor)), "LODList.Items[0].MeshObjects.LoadFromFile");
+                    std::string hiddenOss = animOss.empty() ? std::string() : ModelConvert::HideOss(readBase(GameKey(animOss)));
+                    if (hiddenOss.empty())
+                        LOG_WARN("[content] %s: cannot blank the model of %s%s", who.c_str(), name.c_str(), suffix);
+                    else
+                    {
+                        if (Lower(animActorName) != Lower(name) + suffix)
+                            LOG_WARN("[content] %s: %s%s uses the actor '%s' shared with other buildings — their animated part disappears too",
+                                     who.c_str(), name.c_str(), suffix, animActorName.c_str());
+                        r.files.push_back({ GameKey(animOss), m.mod, std::move(hiddenOss) });
+                    }
+                }
+                ++hidden;
+                LOG_INFO("[content] %s: hiding animated part %s%s (needs a .oss, which mods cannot build yet)",
+                         who.c_str(), name.c_str(), suffix);
+            }
+            if (hidden > 0)
+                LOG_INFO("[content] %s: %d part(s) of the building hidden - add them to the .glb (stage1..stage4, "
+                         "death1, death2, attach, stage1a..stage4a, death1a, death2a) or set family = false",
+                         who.c_str(), hidden);
+        }
+
+        if (st.colors > 0)
+            LOG_INFO("[content] %s: %d material colour(s) without a texture -> palette", who.c_str(), st.colors);
+        if (atlas.images.size() > 1)
+        {
+            LOG_INFO("[content] %s: %zu material texture(s) -> atlas %ux%u (%d cropped to the used UV, %d with "
+                     "repeats baked in)", who.c_str(), atlas.images.size(), atlas.w, atlas.h, st.cropped, st.tiled);
+            for (size_t i = 0; i < atlas.images.size(); ++i)
+                LOG_INFO("[content] %s: texture %zu -> %ux%u at %u,%u", who.c_str(), i + 1, atlas.images[i].rw,
+                         atlas.images[i].rh, atlas.images[i].x, atlas.images[i].y);
+        }
         // Текстура не указана — ищем её сами: материал игры с именем модели (ukrcen.osm -> материал
         // ukrcen -> Material.Texture.image), как у зданий и юнитов игры.
         std::string texture = m.texture;
-        if (texture.empty() && (!images.empty() || !m.image.empty()))
+        if (texture.empty() && (!atlas.images.empty() || !m.image.empty()))
         {
             std::string name = Lower(fs::path(m.osm).stem().string());
             for (const char* lib : { "data\\materials\\buildings\\buildings.mat", "data\\materials\\units\\units.mat",
@@ -620,22 +1097,31 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
         }
         if (texture.empty())
             continue;
+        std::string dds;
         if (!m.image.empty())
         {
+            // Своя картинка вместо картинок .glb. Развёртка модели при этом остаётся та, что в .glb, —
+            // это имеет смысл, когда у модели один материал (иначе UV разложены по атласу и не совпадут).
             std::string one;
             if (!readMod(m.image, &one))
             {
                 LOG_ERROR("[content] %s: image %s not found", who.c_str(), m.image.c_str());
                 continue;
             }
-            if (images.size() > 1)
-                LOG_WARN("[content] %s: image = replaces %zu textures of the .glb with one", who.c_str(), images.size());
-            images = { one };
+            if (atlas.images.size() > 1)
+                LOG_WARN("[content] %s: image = replaces %zu material textures with one, but the UV of the model "
+                         "are laid out for the atlas - they will not match", who.c_str(), atlas.images.size());
+            if (!ModelConvert::ImageToDds(one, m.playerColor, &dds, &error))
+            {
+                LOG_ERROR("[content] %s: %s", who.c_str(), error.c_str());
+                continue;
+            }
+            r.files.push_back({ key(texture), m.mod, std::move(dds) });
+            continue;
         }
-        std::string dds;
-        if (images.empty() || images[0].empty())
-            LOG_ERROR("[content] %s: no texture in the .glb (give the material an image or set image = \"...png\")", who.c_str());
-        else if (!ModelConvert::ImageToDds(images, m.playerColor, &dds, &error))
+        if (atlas.images.empty() || (atlas.images[0].file.empty() && atlas.images[0].raw.empty()))
+            LOG_ERROR("[content] %s: no texture in the .glb (give the material an image or a Base Color, or set image = \"...png\")", who.c_str());
+        else if (!ModelConvert::AtlasToDds(atlas, m.playerColor, &dds, &error))
             LOG_ERROR("[content] %s: %s", who.c_str(), error.c_str());
         else
             r.files.push_back({ key(texture), m.mod, std::move(dds) });
@@ -843,7 +1329,98 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
     // ---- юниты ----
     std::string unitsObjects = readBase(kUnitsObjects);
     std::string mapping, restore, overrides;
-    for (const UnitDef& u : g_units)
+
+    // Свой скелетный юнит: .glb -> .oss + .aaf + .actor + текстура, записи в actors.lib и units.mat.
+    // Логика (.acl), а с ней и имена клипов, — родителя: недостающие клипы дописываются по правилам FillClips.
+    auto MakeUnitModel = [&](UnitDef& u, const std::string& parentProp, const std::string& who) -> bool {
+        const std::string kActorsLib = "data\\actors\\actors.lib", kUnitsMat = "data\\materials\\units\\units.mat";
+        std::ifstream in(u.modDir / std::filesystem::path(std::u8string(u.model.file.begin(), u.model.file.end())), std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        std::string glb = ss.str(), oss, err;
+        if (glb.empty())
+        {
+            LOG_ERROR("[content] %s: model file %s not found", who.c_str(), u.model.file.c_str());
+            return false;
+        }
+        std::vector<ModelConvert::Clip> clips;
+        std::vector<std::string> notes;
+        ModelConvert::SkelStats sst;
+        ModelConvert::Atlas atlas;
+        ModelConvert::SetDirectFrames(u.model.directFrames);
+        bool convertedOk = ModelConvert::GlbToOss(glb, "", &oss, &clips, &atlas, u.model.maxTexture ? u.model.maxTexture : 512,
+                                                  static_cast<float>(u.model.scale), &sst, &notes, &err);
+        ModelConvert::SetDirectFrames(false);
+        if (!convertedOk)
+        {
+            LOG_ERROR("[content] %s: %s", who.c_str(), err.c_str());
+            return false;
+        }
+        for (const std::string& n : notes)
+            LOG_WARN("[content] %s: %s", who.c_str(), n.c_str());
+
+        // Какие имена анимаций ждёт логика родителя: из его .aaf.
+        std::string actorsLib = readBase(kActorsLib);
+        std::string parentActor = ActorFileOf(actorsLib, PropValue(parentProp, "LODActorName"));
+        std::string parentAafPath = PropValue(readBase(GameKey(parentActor)), "Animations.LoadFromFile");
+        std::vector<std::string> required = ModelConvert::AafNames(readBase(GameKey(parentAafPath)));
+        if (required.empty())
+            LOG_WARN("[content] %s: cannot read the parent's animation names (%s) — the model's own clips are used as they are", who.c_str(), parentAafPath.c_str());
+        std::vector<std::string> filled;
+        ModelConvert::FillClips(&clips, required, &filled);
+        for (const std::string& f : filled)
+            LOG_INFO("[content] %s: clip %s", who.c_str(), f.c_str());
+
+        // Текстура: картинка мода или картинки материалов .glb; альфа — маска цвета игрока при playercolor = true.
+        std::string dds;
+        if (!u.model.image.empty())
+        {
+            std::ifstream im(u.modDir / std::filesystem::path(std::u8string(u.model.image.begin(), u.model.image.end())), std::ios::binary);
+            std::ostringstream is;
+            is << im.rdbuf();
+            if (is.str().empty() || !ModelConvert::ImageToDds(is.str(), u.model.playerColor, &dds, &err))
+            {
+                LOG_ERROR("[content] %s: image %s: %s", who.c_str(), u.model.image.c_str(), err.empty() ? "not found" : err.c_str());
+                return false;
+            }
+        }
+        else if (atlas.images.empty() || !ModelConvert::AtlasToDds(atlas, u.model.playerColor, &dds, &err))
+        {
+            LOG_ERROR("[content] %s: no texture in the .glb (give the material an image or a Base Color, or set image = \"...png\"): %s", who.c_str(), err.c_str());
+            return false;
+        }
+
+        std::string sid = u.sid;
+        std::string ossKey = "data\\actors\\units\\" + sid + ".oss", actorKey = "data\\actors\\units\\" + sid + ".actor",
+                    aafKey = "data\\animations\\aaf\\" + sid + ".aaf", ddsKey = "data\\materials\\units\\" + sid + ".dds";
+        std::string actorText = "section.begin {refurl=.\\data\\actors\\ref\\refunit.actor}\r\n   ShaderLODList.List[0].ShaderID = " +
+                                std::to_string(ShaderForBones(sst.bones)) + "\r\n   Animations.LoadFromFile = .\\" + aafKey +
+                                "\r\n   ActorList.Items[0].Name = " + sid + ".mesh\r\n   ActorList.Items[0].LODList.Items[0].MeshObjects.LoadFromFile = .\\" +
+                                ossKey + "\r\nsection.end\r\n";
+        r.files.push_back({ ossKey, u.mod, std::move(oss) });
+        r.files.push_back({ aafKey, u.mod, ModelConvert::ClipsToAaf(clips) });
+        r.files.push_back({ actorKey, u.mod, std::move(actorText) });
+        r.files.push_back({ ddsKey, u.mod, std::move(dds) });
+        add(kActorsLib, "@append\r\nsection.begin {refurl=.\\data\\actors\\ref\\refactors.lib; refkey=units}\r\n   LODActorName = " + sid +
+                            "\r\n   LODActorFileName = .\\" + actorKey + "\r\nsection.end\r\n\r\n");
+        add(kUnitsMat, "@append\r\nsection.begin {refurl=.\\data\\materials\\ref\\refunit.mat}\r\n   Material.Name = " + sid +
+                           "\r\n   Material.Texture.image = .\\" + ddsKey + "\r\nsection.end\r\n\r\n");
+        u.actor = sid;
+        u.mesh = sid + ".mesh";
+        u.material = sid;
+        // Присоединённые части родителя (лошадь у драгуна, колёса у пушки, ...) нарисовались бы поверх своей модели.
+        if (Lower(parentProp).find("autochildrenproperty") != std::string::npos && !u.model.keepChildren)
+        {
+            u.dropChildren = true;
+            LOG_INFO("[content] %s: the parent has attached parts (horse, wheels...) — switched off, put them into your model "
+                     "(children = true in model{} keeps them; not verified in the game)", who.c_str());
+        }
+        LOG_INFO("[content] %s: model %s -> %d vertices, %d triangles, %d bones, %d frames; clips: %s", who.c_str(), u.model.file.c_str(),
+                 sst.verts, sst.tris, sst.bones, sst.frames, ClipList(clips).c_str());
+        return true;
+    };
+
+    for (UnitDef u : g_units)
     {
         std::string who = u.mod + "/unit '" + u.sid + "'";
         std::string parentProp = readBase("data\\objects\\units\\" + u.from + ".prop");
@@ -860,6 +1437,8 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
                 badNation = true;
             }
         if (badNation)
+            continue;
+        if (!u.model.file.empty() && u.actor.empty() && !MakeUnitModel(u, parentProp, who))
             continue;
 
         // .prop — копия родителя со своим sid; модель, материал, анимации — родителя или свои.
@@ -879,6 +1458,8 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
         }
         if (!u.animations.empty())
             text = ReplacePropValue(text, "FrameAnimationCyclesLibName", PropValue(parentProp, "FrameAnimationCyclesLibName"), u.animations);
+        if (u.dropChildren)
+            text = DisableSection(text, "autochildrenproperty");
         r.files.push_back({ "data\\objects\\units\\" + u.sid + ".prop", u.mod, text });
 
         std::string entry = "\\data\\objects\\units\\" + u.from + ".prop";
@@ -1170,6 +1751,7 @@ void Content::Print()
         std::string ns;
         for (const std::string& n : u.nations)
             ns += (ns.empty() ? "" : ",") + n;
-        Console::Print("  unit   %-14s like %-14s nations %s  (%s)", u.sid.c_str(), u.from.c_str(), ns.c_str(), u.mod.c_str());
+        Console::Print("  unit   %-14s like %-14s nations %s%s  (%s)", u.sid.c_str(), u.from.c_str(), ns.c_str(),
+                       u.model.file.empty() ? "" : ("  model " + u.model.file).c_str(), u.mod.c_str());
     }
 }

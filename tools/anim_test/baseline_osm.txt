@@ -1,0 +1,15 @@
+# Хеши GlbToOsm на examples/mods/model_example/models/box.glb, снятые ДО рефакторинга BuildAtlas/RemapUv
+# (2026-09-30). После правок ModelConvert.cpp хеши статичных моделей обязаны остаться теми же.
+part '': osm 1012 bytes hash 7e0b19f03f5b5505 (24 verts, 12 tris)
+part 'stage1': osm 1012 bytes hash 39f4922148554f9d (24 verts, 12 tris)
+part 'stage2': osm 1012 bytes hash 6d80fc647aa52f1d (24 verts, 12 tris)
+part 'stage3': osm 1012 bytes hash d4821a0ab29e639d (24 verts, 12 tris)
+part 'stage4': osm 1012 bytes hash 5c3cff9cea33a895 (24 verts, 12 tris)
+part 'death1': osm 1012 bytes hash ee9953b70b19c49d (24 verts, 12 tris)
+part 'death2': osm 1012 bytes hash 4c04845035b7c49d (24 verts, 12 tris)
+texture: dds 5616 bytes hash 4db302e21fd80265 (64x64)
+# puppet.glb и mill.glb (make_glb.py) — два материала + палитра / один материал
+puppet.glb part '': osm 6196 bytes hash 790b324564af52fd (168 verts, 84 tris)
+puppet.glb texture: dds 5616 bytes hash f75890e4cebc1ae3 (64x64)
+mill.glb part '': osm 1012 bytes hash 044d21c11569f15d (24 verts, 12 tris)
+mill.glb texture: dds 1520 bytes hash 30960f908ec98ea2 (32x32)
