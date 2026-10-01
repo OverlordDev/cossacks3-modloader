@@ -38,4 +38,7 @@ namespace CrashHandler
 
     // Отчёт вручную, без исключения (например, из консоли: .crashtest).
     std::string ReportNow(const char* reason);
+
+    // "модуль  функция+смещение  файл:строка" для адреса кода (наш код — из PDB, движок — из таблицы IDA).
+    std::string DescribeAddress(uintptr_t address);
 }

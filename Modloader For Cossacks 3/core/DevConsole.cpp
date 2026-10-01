@@ -189,6 +189,9 @@ namespace
             "  .content reload     перечитать content.lua (увидит следующая партия)\n"
             "  .mods               Lua-моды (modloader/mods/*/manifest.lua) и их статус\n"
             "  .lua reload         перезагрузить все Lua-моды\n"
+            "  .allocs             крупные выделения памяти игры: кто и сколько просил (с момента запуска)\n"
+            "  .dup                искать одинаковые блоки в памяти игры (сколько лежит копиями)\n"
+            "  .opens [reset]      сколько раз игра открывала одни и те же файлы\n"
             "  .natives            количество нативов\n"
             "  .crashtest [av]     отчёт о сбое вручную / настоящий сбой (пойманный) — проверка modloader\\crashes\n"
             "  .reload             перезагрузить модлоадер из свежей сборки (при инжекте через Cossacks3Loader.dll)\n"
@@ -459,3 +462,9 @@ DevConsole::ExitRequest DevConsole::GetExitRequest()
 {
     return g_exit;
 }
+            else if (cmd == "allocs")
+                MemMap::PrintAllocs();
+            else if (cmd == "dup")
+                MemMap::PrintDuplicates();
+            else if (cmd == "opens")
+                Assets::PrintOpens(arg == "reset");

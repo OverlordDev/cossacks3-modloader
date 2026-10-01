@@ -108,6 +108,8 @@ DWORD WINAPI Loader::MainThread(LPVOID param)
     bool hooks = Hooks::Init();
     if (hooks)
     {
+        if (!MemMap::InstallAllocHook())
+            LOG_WARN("MemMap alloc hook failed to install (.allocs unavailable)");
         if (!WebUi::InstallKeyHooks())
             LOG_WARN("WebUi key polling hooks failed to install (game may still see keys typed into a page)");
         if (!FrameStats::Install())

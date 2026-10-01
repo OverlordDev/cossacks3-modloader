@@ -527,6 +527,12 @@ CrashHandler::Scope::~Scope()
 CrashHandler::Guard::Guard() { ++t_guard; }
 CrashHandler::Guard::~Guard() { --t_guard; }
 
+std::string CrashHandler::DescribeAddress(uintptr_t address)
+{
+    InitSymbols();
+    return Describe(address);
+}
+
 std::string CrashHandler::ReportNow(const char* reason)
 {
     return Report(nullptr, reason, false);
