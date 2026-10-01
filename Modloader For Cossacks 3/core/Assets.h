@@ -49,5 +49,6 @@ namespace Assets
     // заставить движок перечитать библиотеку моделей (команда .lod делает это сама).
     void SetLod(int percent);
 
+    void PrintOpens(bool reset); // .opens: сколько раз игра открывала одни и те же файлы
     void Print(); // в консоль: что и каким модом подменено
 }

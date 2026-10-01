@@ -9,6 +9,8 @@
 #include "TextureShrink.h"
 
 #include <algorithm>
+#include <array>
+#include <unordered_map>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -26,6 +28,9 @@ namespace
     constexpr uintptr_t VaFileExists   = 0x4C3618; // (eax = имя) -> Boolean
 
     void* oOpenStream = nullptr;
+    // Диагностика .opens: сколько раз игра открыла каждый путь, отдельно по трём перехватам: [0] открытие, [1] открытие через архивы,
+    // [2] проверка существования. Открытие может идти через два перехвата сразу — не складываем.
+    std::unordered_map<std::string, std::array<int, 3>> g_opens;
     void* oOpenStream2 = nullptr;
     void* oFileExists = nullptr;
 
@@ -44,6 +49,12 @@ namespace
     std::set<std::string> g_seen;            // dev-лог: какие скрипты движок читал
     std::set<std::string> g_contentKeys;     // что добавил content.lua — чтобы можно было пересобрать
     std::recursive_mutex g_mutex;
+    // Установка (Scan, content.lua, LOD) идёт в потоке загрузчика, а игра параллельно уже читает свои файлы.
+    // Раньше перехваты вставали ПОСЛЕ установки: чем дольше content (конвертация больших .glb — секунды), тем
+    // вероятнее игра успевала прочитать скрипты нетронутыми (нация из content.lua не появлялась, лог чистый).
+    // Теперь перехваты ставятся первыми, а чтение файлов игрой ждёт конца установки (поток установки не ждёт).
+    std::atomic<bool> g_ready{ false };
+    std::atomic<DWORD> g_installThread{ 0 };
     std::string g_gameDir;
 
     // Встроенные правки модлоадера — для этих файлов сборка идёт всегда.
@@ -392,13 +403,17 @@ namespace
     }
 
     // Вызывается из перехватов: вернуть путь мода или исходный, если подмены нет.
-    const char* __cdecl MapPath(const char* path)
+    const char* __cdecl MapPath(const char* path, int hook)
     {
         Hooks::InFlight inFlight; // файловые хуки — naked, считают здесь
         if (!path)
             return path;
+        if (!g_ready.load() && GetCurrentThreadId() != g_installThread.load())
+            for (int i = 0; i < 12000 && !g_ready.load(); ++i) // не дольше минуты: зависший content не должен вешать игру насовсем
+                Sleep(5);
         std::string key = Normalize(path, g_gameDirKey);
         std::lock_guard lock(g_mutex);
+        ++g_opens[key][hook];
         MaybeShrinkTexture(key);
         if (Console::Dev() && IsScript(key) && key.find(".inc") == std::string::npos && g_seen.insert(key).second)
             LOG_DEV("[files] engine reads %s", key.c_str());
@@ -420,9 +435,10 @@ namespace
         {
             push ecx
             push edx
+            push 0
             push eax
             call MapPath
-            add esp, 4
+            add esp, 8
             pop edx
             pop ecx
             jmp oOpenStream
@@ -435,9 +451,10 @@ namespace
         {
             push ecx
             push edx
+            push 1
             push eax
             call MapPath
-            add esp, 4
+            add esp, 8
             pop edx
             pop ecx
             jmp oOpenStream2
@@ -448,9 +465,10 @@ namespace
     {
         __asm
         {
+            push 2
             push eax
             call MapPath
-            add esp, 4
+            add esp, 8
             jmp oFileExists
         }
     }
@@ -634,8 +652,16 @@ bool Assets::Install()
 {
     g_gameDir = GameDir();
     g_gameDirKey = Normalize(g_gameDir + "\\", {});
+    g_installThread = GetCurrentThreadId();
     for (const char* key : kBuiltinFiles)
         g_pending.insert(key);
+
+    // Перехваты нужны всегда: встроенные правки скриптов (события модлоадера) собираются при чтении.
+    // Ставим ДО тяжёлой части — см. g_ready.
+    bool ok = Hooks::CreateRaw("File open", GameApi::Addr(VaOpenStream), reinterpret_cast<void*>(hkOpenStream), &oOpenStream);
+    ok &= Hooks::CreateRaw("File open (archives)", GameApi::Addr(VaOpenStream2), reinterpret_cast<void*>(hkOpenStream2), &oOpenStream2);
+    ok &= Hooks::CreateRaw("File exists", GameApi::Addr(VaFileExists), reinterpret_cast<void*>(hkFileExists), &oFileExists);
+
     Scan();
     GenerateContent();
     g_texMax = ReadTextureMax();
@@ -643,15 +669,11 @@ bool Assets::Install()
         LOG_INFO("[textures] режим экономии памяти: текстуры зданий/окружения/декалей не больше %u px", g_texMax);
     GenerateLod();
     ScanWorkshop();
-    // Перехваты нужны всегда: встроенные правки скриптов (события модлоадера) собираются при чтении.
-
-    bool ok = Hooks::CreateRaw("File open", GameApi::Addr(VaOpenStream), reinterpret_cast<void*>(hkOpenStream), &oOpenStream);
-    ok &= Hooks::CreateRaw("File open (archives)", GameApi::Addr(VaOpenStream2), reinterpret_cast<void*>(hkOpenStream2), &oOpenStream2);
-    ok &= Hooks::CreateRaw("File exists", GameApi::Addr(VaFileExists), reinterpret_cast<void*>(hkFileExists), &oFileExists);
     if (ok && !g_list.empty())
         LOG_INFO("[assets] %d file(s) from mods will replace game files", static_cast<int>(g_list.size()));
     if (ok && !g_patches.empty())
         LOG_INFO("[patch] %d game file(s) will be patched by mods", static_cast<int>(g_patches.size()));
+    g_ready = true; // с этого момента игра, ждавшая в MapPath, получает готовые подмены
     ok &= Content::InstallLocale();
     return ok;
 }
@@ -729,6 +751,59 @@ void Assets::SetLod(int percent)
 const std::vector<Assets::Override>& Assets::List()
 {
     return g_list;
+}
+
+void Assets::PrintOpens(bool reset)
+{
+    std::lock_guard lock(g_mutex);
+    if (reset)
+    {
+        g_opens.clear();
+        Console::Print("opens: счётчик сброшен");
+        return;
+    }
+    struct Row { std::string key; int open, arch, exists; long long size; long long wasted; };
+    std::vector<Row> rows;
+    long long total = 0, totalBytes = 0, wasted = 0;
+    int repeated = 0;
+    for (const auto& [key, c] : g_opens)
+    {
+        std::error_code ec;
+        long long size = 0;
+        fs::path real = fs::path(g_gameDir) / key;
+        if (auto it = g_map.find(key); it != g_map.end())
+            real = it->second.get();
+        size = static_cast<long long>(fs::file_size(real, ec));
+        if (ec)
+            size = 0;
+        int opens = std::max(c[0], c[1]);
+        total += opens;
+        totalBytes += size * opens;
+        long long w = opens > 1 ? size * (opens - 1) : 0;
+        wasted += w;
+        repeated += opens > 1;
+        rows.push_back({ key, c[0], c[1], c[2], size, w });
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.wasted > b.wasted; });
+    Console::Print("opens: %zu разных путей, открытий %lld (прочитано ~%lld МБ), путей открыто больше одного раза %d, "
+                   "повторно прочитано ~%lld МБ",
+                   rows.size(), total, totalBytes / 1048576, repeated, wasted / 1048576);
+    Console::Print("  открытие через два перехвата сразу считается по большему из двух. Повторное чтение НЕ значит лишнюю память: "
+                   "сравнивайте с .dup.");
+    for (size_t i = 0; i < std::min<size_t>(rows.size(), 15); ++i)
+        if (rows[i].wasted > 0)
+            Console::Print("  %3dx %7.1f МБ  %s", std::max(rows[i].open, rows[i].arch), rows[i].size / 1048576.0, rows[i].key.c_str());
+    std::map<std::string, std::pair<long long, long long>> byExt;
+    for (const Row& r : rows)
+    {
+        size_t dot = r.key.find_last_of('.');
+        auto& e = byExt[dot == std::string::npos ? "(нет)" : r.key.substr(dot)];
+        e.first += std::max(r.open, r.arch);
+        e.second += r.size * std::max(r.open, r.arch);
+    }
+    for (const auto& [ext, e] : byExt)
+        if (e.second > 20 * 1048576)
+            Console::Print("  по типам: %-8s открытий %lld, прочитано ~%lld МБ", ext.c_str(), e.first, e.second / 1048576);
 }
 
 void Assets::Print()
