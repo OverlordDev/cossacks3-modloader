@@ -51,6 +51,17 @@
       if (/^gPlayer\[\d+\]$/.test(path))
         return { name: 'Игрок ' + path.match(/\d+/)[0], team: 1, bhuman: true, startx: 1.5 };
       if (/\.settings$/.test(path)) return { difficulty: 2, nation: 'ukr' };
+      if (/^gPlayer\[\d+\]\.objbase\[24\]/.test(path))
+        return { sid: 'hetmguard', maxhp: 0, shield: 0, buildtime: 0, speed: 0,
+                 price: { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 }, weapon: { 0: { damage: 0 }, 1: { damage: 0 } } };
+      if (/^gPlayer\[\d+\]\.objbase\[5\]/.test(path))
+        return { sid: 'hetmguard', maxhp: 200, shield: 0, buildtime: 20, speed: 0.67,
+                 price: { 0: 60, 1: 0, 2: 0, 3: 11, 4: 5, 5: 0, 6: 0 }, protection: { 0: 0, 1: 0 },
+                 weapon: { 0: { damage: 5, damageinit: 5, radiusmax: 20, pause: 60 },
+                           1: { damage: 40, damageinit: 40, damagestatic: 0, damagepercent: 0, radiusmax: 130, pause: 400 } } };
+      if (/^gObjProp\[\d+\]\[\d+\]/.test(path))
+        return { id: 3, sid: 'hetmguard', vision: 900, radius: 1.5, rotatespeed: 0.4, searchradius: 352, minattackradius: 12,
+                 bartillery: false, weapon: { 1: { enabled: true, cost: { 0: 0, 1: 0, 2: 0, 3: 0, 4: 3, 5: 6 }, radiusmin: 0 } } };
       if (/^obj\(/.test(path))
         return { sid: path.includes('201') ? 'mill18' : 'peasant', hp: 50, maxhp: 50,
                  x: -12.5, z: 40.25, player: 0, bbuilding: path.includes('201') };
@@ -58,6 +69,25 @@
     },
 
     'state.set': () => true,
+
+    // Характеристики типа: страница читает их state.read по путям gPlayer[p].objbase[c][u] и gObjProp[c][u]
+    // (у первого места типа — нули, как у игры для нации, не заполненной у игрока; у второго — настоящие значения).
+    'balance.places': (sid) => {
+      if (sid === 'mill18') throw new Error("balance: unknown unit type 'mill18' (balance.types() lists all)");
+      return [{ country: 24, id: 3 }, { country: 5, id: 3 }];
+    },
+    'units.stats': (h) => ({
+      handle: h, player: 0, cid: 5, id: 3,
+      base: [['maxhp', 200], ['shield', 0], ['buildtime', 20], ['speed', 0.67], ['price[0]', 60], ['price[3]', 11],
+             ['weapon[0].damage', 5], ['weapon[0].damageinit', 5], ['weapon[1].damage', 40], ['weapon[1].damageinit', 40],
+             ['weapon[1].radiusmax', 130], ['weapon[1].pause', 400]],
+      prop: [['vision', 900], ['radius', 1.5], ['weapon[1].enabled', true], ['weapon[1].cost[4]', 3], ['bartillery', false]],
+    }),
+    'balance.set': () => true,
+    'balance.setProp': () => true,
+    'balance.setHP': () => true,
+    'balance.setDamage': () => true,
+    'balance.setSpeed': () => true,
 
     'query.scan': (opts) => {
       const all = [
@@ -100,7 +130,7 @@
     // Выделение: два объекта — крестьянин и мельница с очередью и улучшением.
     'units.selected': () => [101, 201],
     'units.info': (h) => ({ handle: h, sid: h === 201 ? 'mill18' : 'peasant',
-                            hp: h === 201 ? 900 : 50, x: -20, z: 35, player: 0 }),
+                            hp: h === 201 ? 900 : 50, maxhp: h === 201 ? 900 : 200, x: -20, z: 35, player: 0, cid: 5, id: 3 }),
     'buildings.info': (h) => h !== 201 ? null : ({
       sid: 'mill18', player: 0,
       produce: [{ sid: 'peasant', price: { food: 50, wood: 0, stone: 0, gold: 0, iron: 0, coal: 0 } }],

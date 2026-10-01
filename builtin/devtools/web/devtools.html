@@ -112,6 +112,31 @@
                      border: 1px solid var(--line); border-radius: 3px; font: inherit; padding: 0 4px; }
   #treeOut > .node { border-left: 0; padding-left: 0; }
 
+
+  /* «Характеристики типа»: что у юнита можно менять (balance / content.lua base). */
+  details.stats { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; }
+  details.stats > summary { cursor: pointer; color: var(--acc); }
+  details.stats > summary span { color: var(--dim); }
+  .stats .grp { margin: 8px 0 3px; color: var(--warn); }
+  .stats .hint { color: var(--dim); font-size: 11px; }
+  .stats td.k { width: 42%; cursor: help; }
+  .stats td.k .hint { display: block; word-break: normal; }
+  .stats tr.pending input { border-color: var(--warn); }
+  .stats tr.applied input { border-color: var(--acc); }
+  .stats .applybar { position: sticky; top: -8px; z-index: 2; background: var(--bg2); padding: 5px 0; display: flex;
+                     gap: 8px; align-items: center; border-bottom: 1px solid var(--line); }
+  .stats .applybar .n { color: var(--dim); }
+  button.act.go { background: #1d4d2f; border-color: #2f8a52; }
+  button.act.go[disabled] { opacity: .4; cursor: default; }
+
+  /* Готовый код — снизу панели, отдельно от карточек: их перерисовка (смена выделения) его не трогает. */
+  #codeBar { display: none; border-top: 1px solid var(--line); padding: 6px 10px; background: var(--bg2); }
+  #codeBar.on { display: block; }
+  #codeBar .top { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; color: var(--warn); }
+  #codeBar .top span { flex: 1; }
+  #codeBar textarea { width: 100%; height: 110px; background: #0d1117; color: var(--fg); border: 1px solid var(--line);
+                      border-radius: 3px; font: inherit; padding: 4px 6px; resize: vertical; }
+
   pre { margin: 0; white-space: pre-wrap; word-break: break-all; font: inherit; }
 </style>
 </head>
@@ -204,6 +229,7 @@
       <div id="costOut" class="empty">Пока никто к игре не обращался.</div>
     </section>
   </main>
+  <div id="codeBar"><div class="top"><span>Готовый код (копится, не стирается)</span><button class="act" id="codeCopy">Копировать</button><button class="act" id="codeClear">Очистить всё</button></div><textarea readonly spellcheck="false"></textarea></div>
 </div>
 
 <script>
@@ -277,6 +303,20 @@ function fieldRow(handle, key, value) {
          `<input data-h="${handle}" data-k="${esc(key)}" value="${esc(value)}"></td></tr>`;
 }
 
+async function loadObjFields(d) {
+  const handle = d.dataset.h, body = d.querySelector('.objBody');
+  body.innerHTML = '<div class="note">Читаю…</div>';
+  const obj = await api('state.read', `obj(${handle})`, 1);
+  const o = obj.ok && obj.value || {};
+  const keys = Object.keys(o).filter(k => typeof o[k] !== 'object').sort();
+  if (!keys.length) {
+    body.innerHTML = `<div class="err">state.read(obj(${esc(handle)})): ${esc(obj.error || 'пусто')}</div>`;
+    return;
+  }
+  body.innerHTML = '<table>' + keys.map(k => fieldRow(handle, k, o[k])).join('') + '</table>';
+  body.querySelectorAll('input').forEach(inp => inp.onchange = () => applyField(inp));
+}
+
 async function applyField(input) {
   const path = `obj(${input.dataset.h}).${input.dataset.k}`;
   let v = input.value;
@@ -290,20 +330,16 @@ async function applyField(input) {
 // Что рисуем на один выделенный объект.
 async function card(handle) {
   const info = await api('units.info', handle);
-  const obj  = await api('state.read', `obj(${handle})`, 1);
-  const o = obj.ok && obj.value || {};
   const i = info.ok && info.value || {};
-  const sid = i.sid || o.sid || '?';
+  const sid = i.sid || '?';
 
   let html = `<div class="card"><h3>${esc(sid)} <span>хендл ${handle}</span></h3>`;
 
-  // Поля объекта — по алфавиту, чтобы не прыгали между обновлениями.
-  const keys = Object.keys(o).filter(k => typeof o[k] !== 'object').sort();
-  if (keys.length) {
-    html += '<table>' + keys.map(k => fieldRow(handle, k, o[k])).join('') + '</table>';
-  } else if (!obj.ok) {
-    html += `<div class="err">state.read: ${esc(obj.error)}</div>`;
-  }
+  // Поля самой записи объекта (TObj) читаем ТОЛЬКО по раскрытию. state.read(obj(handle)) у части объектов даёт
+  // нарушение доступа внутри игры (2026-09-30: sub_51D464 читает по нулевому указателю; игра выживает, но в лог
+  // идёт CRASH), а зовать его при каждой смене выделения незачем.
+  html += `<details class="objf" data-h="${handle}"><summary style="cursor:pointer;color:var(--dim)">Поля объекта (TObj)</summary>` +
+          '<div class="objBody"></div></details>';
 
   // Если это здание — что оно умеет производить и что исследовать.
   // Ровно тот случай, ради которого инспектор и нужен: заменяя худ на CEF, надо
@@ -333,6 +369,9 @@ async function card(handle) {
       }).join('');
     }
   }
+  if (sid !== '?')
+    html += `<details class="stats" data-h="${handle}" data-sid="${esc(sid)}" data-player="${Number(i.player) || 0}" data-cid="${Number.isInteger(i.cid) ? i.cid : ''}" data-tid="${Number.isInteger(i.id) ? i.id : ''}" data-hp="${Number.isFinite(i.hp) ? i.hp : ''}" data-maxhp="${Number.isFinite(i.maxhp) ? i.maxhp : ''}"><summary>Характеристики типа <span>— что можно менять</span></summary>`
+          + '<div class="statsBody"></div></details>';
   return html + '</div>';
 }
 
@@ -368,18 +407,333 @@ function section(title, list, makeButton, call) {
   return html + `<div style="color:var(--dim);margin-top:2px">${esc(call)}</div>`;
 }
 
+
+// ── «Характеристики типа»: что у юнита вообще можно менять ────────────────────
+// Данные — TObjBase (свои у каждого игрока: здоровье, цена, скорость, урон) и TObjProp (общее для типа: обзор,
+// радиусы). Читаем у ВЛАДЕЛЬЦА выбранного юнита и в той нации, где у типа есть здоровье: игра заполняет objbase не
+// для всех наций (у новой нации из content.lua у игрока 0 были одни нули).
+//
+// Правки копятся, кнопка «Применить в игре» шлёт их тем же вызовом balance.*, каким это сделал бы мод. Готовый код
+// для content.lua и Lua-мода лежит в нижней панели #codeBar: карточки перерисовываются при смене выделения, код — нет.
+//
+// В самой игре правки на живой партии НЕ проверялись (только на стенде страницы).
+const RES = ['еда', 'дерево', 'камень', 'золото', 'железо', 'уголь'];
+
+// Что поле значит. Первая часть — известное по коду игры/модлоадера; строки с «≈» — по имени поля, в игре не сверено.
+function statHint(group, path) {
+  const g = path.replace(/\[\d+\]/g, '[]');
+  const idx = (path.match(/\d+/g) || []).map(Number);
+  const w = idx[0];
+  const T = {
+    base: {
+      'maxhp': 'Максимальное здоровье. Живым юнитам пересчитывается пропорционально.',
+      'shield': '≈ Щит (значение по умолчанию 0).',
+      'buildtime': 'Время найма юнита.',
+      'speed': 'ИНТЕРВАЛ шага: МЕНЬШЕ — БЫСТРЕЕ (1 = обычный). Удобнее поле «скорость ×» выше.',
+      'fishingspeed': '≈ Скорость рыбалки.',
+      'fishingmax': '≈ Сколько может выловить.',
+      'bproduceenabled': '≈ Разрешён ли найм этого типа.',
+      'price[]': 'Цена найма: ' + (idx[0] < 6 ? RES[idx[0]] : 'ресурс №' + idx[0]) + '.',
+      'protection[]': 'Защита от вида урона №' + idx[0] + '.',
+      'weapon[].damage': 'ИТОГОВЫЙ урон оружия №' + w + ' (0 — штык, 1 — выстрел у мушкетёров). Игра считает его из damageinit — правьте оба (кнопка это делает).',
+      'weapon[].damageinit': 'БАЗОВЫЙ урон оружия №' + w + '. damage = (damageinit + damagestatic) × (1 + damagepercent).',
+      'weapon[].damagestatic': '≈ Прибавка к урону от улучшений (плоская).',
+      'weapon[].damagepercent': '≈ Прибавка к урону от улучшений (процент).',
+      'weapon[].radiusmax': 'Наибольшая дальность оружия №' + w + '.',
+      'weapon[].pause': 'Пауза между выстрелами/ударами оружия №' + w + ' (меньше — чаще).',
+      'weapon[].dispertion': '≈ Разброс выстрела.',
+    },
+    prop: {
+      'vision': 'Обзор (радиус видимости).',
+      'radius': '≈ Радиус юнита (размер для столкновений).',
+      'rotatespeed': '≈ Скорость поворота.',
+      'searchradius': '≈ Радиус поиска цели.',
+      'minattackradius': '≈ Минимальная дальность атаки.',
+      'costpercent': '≈ Множитель стоимости.',
+      'walkintervalfactor': '≈ Множитель интервала ходьбы.',
+      'peasantabsorber': '≈ Сколько крестьян вмещает.',
+      'transport': '≈ Вместимость транспорта.',
+      'explradius': '≈ Радиус взрыва.',
+      'score': '≈ Очки за юнита.',
+      'airole': '≈ Роль в ИИ.',
+      'aiforce': '≈ Сила юнита для оценки ИИ.',
+      'exitmaxdelay': '≈ Максимальная задержка выхода из здания.',
+      'weapon[].enabled': 'Есть ли у типа оружие №' + w + '.',
+      'weapon[].radiusmin': '≈ Наименьшая дальность оружия №' + w + '.',
+      'weapon[].addradius': '≈ Добавка к дальности оружия №' + w + '.',
+      'weapon[].detectradiusmin': '≈ Наименьшая дальность обнаружения цели.',
+      'weapon[].detectradiusmax': '≈ Наибольшая дальность обнаружения цели.',
+      'weapon[].cost[]': '≈ Расход ресурса «' + (idx[1] < 6 ? RES[idx[1]] : '№' + idx[1]) + '» на выстрел (у мушкетёров — железо и уголь).',
+      'weapon[].kind': '≈ Вид оружия (пуля/ядро/граната…).',
+      'weapon[].attmask': '≈ Маска целей, по которым бьёт оружие.',
+      'weapon[].fxshot': '≈ Эффект выстрела.',
+      'weapon[].weaponsid': '≈ Имя оружия.',
+      'weapon[].weaponid': '≈ Номер оружия.',
+      'cankill[]': '≈ Может ли убить цель категории №' + idx[0] + '.',
+      'consume[]': '≈ Потребление ресурса «' + (idx[0] < 6 ? RES[idx[0]] : '№' + idx[0]) + '».',
+    },
+  };
+  const t = T[group][g];
+  if (t) return t;
+  if (/^b[a-z]+$/.test(path) && group === 'prop') return '≈ Флаг типа (' + path.slice(1) + ').';
+  return '';
+}
+
+// Плоский список полей: массивы и записи раскрываются в пути вида weapon[1].damage (так их понимает balance.set).
+// Lua-массив с нуля приходит как объект {"0":..,"1":..} — ключи-числа считаем индексами.
+function flattenStats(v, prefix, out) {
+  if (v === null || v === undefined) return out;
+  if (Array.isArray(v) || (typeof v === 'object' && Object.keys(v).length && Object.keys(v).every(k => /^\d+$/.test(k)))) {
+    for (const k of Object.keys(v)) flattenStats(v[k], prefix + '[' + k + ']', out);
+  } else if (typeof v === 'object') {
+    for (const k of Object.keys(v)) flattenStats(v[k], prefix ? prefix + '.' + k : k, out);
+  } else if (['number', 'boolean', 'string'].includes(typeof v)) {
+    out.push([prefix, v]);
+  }
+  return out;
+}
+
+// Правки по типам: statEdits[sid][group][path] = { value, applied }. Живёт всю сессию страницы.
+const statEdits = {};
+const statRows = {};    // sid -> [[group, path, исходное значение]] — чтобы отличать правку от возврата к прежнему
+
+function luaKey(path) { return /^[A-Za-z_]\w*$/.test(path) ? path : '["' + path + '"]'; }
+function luaVal(v) { return typeof v === 'string' ? JSON.stringify(v) : String(v); }
+
+// Готовый код для ВСЕХ правленых типов: content.lua (unit{ base=, prop= }) и Lua-мод (balance.*).
+function statSnippet() {
+  const sids = Object.keys(statEdits).filter(s => Object.keys(statEdits[s].base).length + Object.keys(statEdits[s].prop).length);
+  if (!sids.length) return '';
+  let cl = '', lua = '';
+  for (const sid of sids) {
+    const e = statEdits[sid];
+    const base = [], prop = [], calls = [];
+    for (const [p, { value: v }] of Object.entries(e.base)) {
+      if (p === 'speed×') {
+        base.push(`speed = ${Number((1 / v).toFixed(4))}`);
+        calls.push(`balance.setSpeed("${sid}", ${v})`);
+      } else if (/^weapon\[\d+\]\.damage$/.test(p)) {
+        base.push(`["${p}init"] = ${v}`, `["${p}"] = ${v}`);
+        calls.push(`balance.setDamage("${sid}", ${v}, ${p.match(/\d+/)[0]})`);
+      } else if (p === 'maxhp') {
+        base.push(`maxhp = ${v}`);
+        calls.push(`balance.setHP("${sid}", ${v})`);
+      } else {
+        base.push(`${luaKey(p)} = ${luaVal(v)}`);
+        calls.push(`balance.set("${sid}", "${p}", ${luaVal(v)})`);
+      }
+    }
+    for (const [p, { value: v }] of Object.entries(e.prop)) {
+      prop.push(`${luaKey(p)} = ${luaVal(v)}`);
+      calls.push(`balance.setProp("${sid}", "${p}", ${luaVal(v)})`);
+    }
+    cl += `-- ${sid}:\n` + (base.length ? `base = { ${base.join(', ')} },\n` : '') + (prop.length ? `prop = { ${prop.join(', ')} },\n` : '');
+    lua += calls.join('\n') + '\n';
+  }
+  return '-- content.lua, внутри unit { sid = ..., from = ..., ... }:\n' + cl +
+         '\n-- Lua-мод (shared.lua):  events.on("game.start", function()\n' + lua + '-- end)';
+}
+
+function refreshCodeBar() {
+  const bar = document.getElementById('codeBar');
+  const text = statSnippet();
+  bar.classList.toggle('on', !!text);
+  bar.querySelector('textarea').value = text;
+}
+
+function editCount(sid, pendingOnly) {
+  const e = statEdits[sid];
+  if (!e) return 0;
+  return [...Object.values(e.base), ...Object.values(e.prop)].filter(x => !pendingOnly || !x.applied).length;
+}
+
+function statRow(group, path, value, sid) {
+  const e = statEdits[sid] && statEdits[sid][group][path];
+  const h = statHint(group, path);
+  const tip = (h ? h + '\n' : '') + `Поле ${group === 'base' ? 'TObjBase' : 'TObjProp'}.${path}` +
+              (typeof value === 'boolean' ? ' (флаг)' : typeof value === 'number' && !Number.isInteger(value) ? ' (дробное)' : '') +
+              `\nСейчас в игре: ${value}\nМеняется: ${group === 'base' ? 'balance.set / setHP / setDamage' : 'balance.setProp'}`;
+  const cur = e ? e.value : value;
+  const cls = e ? (e.applied ? 'applied' : 'pending') : '';
+  return `<tr class="${cls}" data-f="${esc(path.toLowerCase())}" title="${esc(tip)}"><td class="k">${esc(path)}` +
+         (h ? `<span class="hint">${esc(h.replace(/^≈ /, ''))}</span>` : '') + `</td>` +
+         `<td class="v"><input data-g="${group}" data-p="${esc(path)}" data-o="${esc(value)}" value="${esc(cur)}"></td></tr>`;
+}
+
+// Владелец и тип: units.info отдаёт player; страну/номер типа берём у той нации, где у типа есть здоровье.
+// Есть ли в записи хоть одно ненулевое число. Раньше смотрели на поле maxhp, но оно бывает записано иначе — тогда
+// настоящие значения принимались за нулевые и выводилась ложная ошибка.
+function hasStatData(v) {
+  return flattenStats(v, '', []).some(([p, x]) => typeof x === 'number' && x !== 0);
+}
+
+async function readStats(sid, player, cid, id, handle) {
+  const problems = [];
+  // Основной путь: units.stats(handle) — читает то же место, что units.info, и отдаёт пары «путь — значение».
+  if (handle !== undefined) {
+    const st = await api('units.stats', handle);
+    if (st.ok && st.value && Array.isArray(st.value.base) && st.value.base.length)
+      return { country: st.value.cid, id: st.value.id, baseList: st.value.base, propList: st.value.prop || [], problems: [] };
+    problems.push('units.stats(' + handle + '): ' + (st.ok ? 'пусто' : st.error));
+  }
+  // Точная запись объекта: нацию и номер типа даёт units.info. У новой нации из content.lua / у типа, живущего в
+  // нескольких нациях, угадывать по balance.places нельзя — читались нули.
+  let spots = [];
+  if (Number.isInteger(cid) && Number.isInteger(id)) spots.push({ country: cid, id });
+  else {
+    const places = await api('balance.places', sid);
+    if (!places.ok) return { error: 'balance.places("' + sid + '"): ' + places.error };
+    spots = Array.isArray(places.value) ? places.value : Object.values(places.value || {});
+    if (!spots.length) return { error: 'balance.places("' + sid + '") вернул пустой список: ' + JSON.stringify(places.value) };
+  }
+  let best = null;
+  for (const t of spots) {
+    const path = `gPlayer[${player}].objbase[${t.country}][${t.id}]`;
+    const b = await api('state.read', path, 2);
+    if (!b.ok) { problems.push(`state.read("${path}", 2): ${b.error}`); continue; }
+    const cand = { country: t.country, id: t.id, base: b.value };
+    if (!best) best = cand;
+    if (hasStatData(b.value)) { best = cand; break; }
+  }
+  if (!best) return { error: 'не удалось прочитать ни одно место типа «' + sid + '» (' + spots.length + ' шт.):\n' + problems.join('\n') };
+  const propPath = `gObjProp[${best.country}][${best.id}]`;
+  const pr = await api('state.read', propPath, 2);
+  if (!pr.ok) problems.push(`state.read("${propPath}", 2): ${pr.error}`);
+  best.prop = pr.ok ? pr.value : {};
+  best.problems = problems;
+  return best;
+}
+
+async function loadStats(d) {
+  const sid = d.dataset.sid, player = Number(d.dataset.player || 0), body = d.querySelector('.statsBody');
+  body.innerHTML = '<div class="note">Читаю характеристики…</div>';
+  const cid = d.dataset.cid === '' ? undefined : Number(d.dataset.cid);
+  const tid = d.dataset.tid === '' ? undefined : Number(d.dataset.tid);
+  const r = await readStats(sid, player, cid, tid, d.dataset.h === undefined ? undefined : Number(d.dataset.h));
+  if (r.error) { body.innerHTML = `<div class="err" style="white-space:pre-wrap">${esc(r.error)}</div>`; say(r.error, true); return; }
+  // Сырьё в консоль страницы (вкладка «Lua»): если что-то пришло не тем — видно, что именно.
+  say('характеристики ' + sid + ' (игрок ' + player + ', нация ' + r.country + ', тип ' + r.id + '): base = ' +
+      JSON.stringify(r.baseList || r.base).slice(0, 700));
+  const base = (r.baseList || flattenStats(r.base, '', [])).map(x => [x[0], x[1]]).filter(([p]) => p !== 'sid');
+  // maxhp читает и units.info — напрямую из игры, без разбора записи. Если запись отдала пусто/не число, берём его.
+  const infoMax = d.dataset.maxhp === '' ? NaN : Number(d.dataset.maxhp);
+  const hpRow = base.find(([p]) => p === 'maxhp');
+  if (Number.isFinite(infoMax) && infoMax > 0) {
+    if (!hpRow) base.unshift(['maxhp', infoMax]);
+    else if (typeof hpRow[1] !== 'number' || hpRow[1] <= 0) hpRow[1] = infoMax;
+  }
+  const prop = (r.propList || flattenStats(r.prop, '', [])).map(x => [x[0], x[1]]).filter(([p]) => !/^(id|sid)$/.test(p));
+  statRows[sid] = [...base.map(([p, v]) => ['base', p, v]), ...prop.map(([p, v]) => ['prop', p, v])];
+  statEdits[sid] = statEdits[sid] || { base: {}, prop: {} };
+  const zero = !base.some(([p, x]) => typeof x === 'number' && x !== 0);
+  const inGame = await api('game.isInGame');
+  const outOfMatch = !(inGame.ok && inGame.value);
+  if (r.problems && r.problems.length) say(r.problems.join('\n'), true);
+  const sm = statEdits[sid].base['speed×'];
+
+  const live = d.dataset.hp !== '' ? `<div class="note">Сейчас у юнита: здоровье ${d.dataset.hp} из ${d.dataset.maxhp} (units.info).</div>` : '';
+  let html = live + `<div class="note">Читаю у игрока ${player}, нация №${r.country}, тип №${r.id}. Наведите на поле — подсказка. `
+           + 'Правьте значения и жмите <b>«Применить в игре»</b>: пойдёт вызов <b>balance.*</b> на ВСЕХ игроков '
+           + '(живым юнитам — здоровье, урон, скорость). Готовый код копится внизу панели.</div>'
+           + (zero ? (outOfMatch
+             ? '<div class="err">Вне партии игра не заполняет характеристики юнитов (objbase) — тут одни нули. '
+               + 'Начните партию и выделите юнита: цифры появятся.</div>'
+             : '<div class="err">Все характеристики этого типа нулевые: у игрока ' + player + ' статы этой нации не заполнены '
+               + '(не его нация?). Значения ниже могут быть нулевыми.</div>') : '')
+           + '<div class="applybar"><button class="act go" data-role="apply">Применить в игре</button>'
+           + '<button class="act" data-role="reset">Сбросить правки</button><span class="n" data-role="count"></span></div>'
+           + '<div class="bar" style="margin-top:6px"><input id="statFilter" placeholder="фильтр по имени поля: weapon, price, speed…"></div>';
+  html += '<div class="grp">Юнит (по игроку) — TObjBase</div><table>'
+        + `<tr class="${sm !== undefined ? (sm.applied ? 'applied' : 'pending') : ''}" data-f="speed×" title="Множитель скорости: 2 — вдвое быстрее обычного.\nСтавит поле speed = 1 / множитель (у игры это интервал шага)."><td class="k">скорость ×<span class="hint">во сколько раз быстрее обычного (2 — вдвое)</span></td>`
+        + `<td class="v"><input data-g="base" data-p="speed×" data-o="" value="${sm !== undefined ? sm.value : ''}" placeholder="1"></td></tr>`
+        + base.map(([p, v]) => statRow('base', p, v, sid)).join('') + '</table>';
+  html += '<div class="grp">Тип (общее) — TObjProp</div><table>' + prop.map(([p, v]) => statRow('prop', p, v, sid)).join('') + '</table>';
+  body.innerHTML = html;
+
+  const count = () => {
+    const n = editCount(sid, true);
+    body.querySelector('[data-role=count]').textContent = n ? `ждут применения: ${n}` : (editCount(sid) ? 'всё применено' : '');
+    body.querySelector('[data-role=apply]').disabled = !n;
+  };
+  count();
+
+  body.querySelector('#statFilter').oninput = e => {
+    const q = e.target.value.trim().toLowerCase();
+    body.querySelectorAll('tr[data-f]').forEach(tr => tr.style.display = !q || tr.dataset.f.includes(q) ? '' : 'none');
+  };
+
+  // Правка поля: сравниваем с исходным — вернули как было, правку снимаем.
+  body.querySelectorAll('td.v input').forEach(inp => inp.oninput = () => {
+    const g = inp.dataset.g, p = inp.dataset.p, raw = inp.value.trim();
+    const tr = inp.closest('tr');
+    const orig = inp.dataset.o;
+    const edits = statEdits[sid][g];
+    if (raw === '' || raw === orig) {
+      delete edits[p];
+      tr.className = '';
+    } else {
+      let v = raw;
+      if (v === 'true' || v === 'false') v = v === 'true';
+      else if (!isNaN(Number(v))) v = Number(v);
+      edits[p] = { value: v, applied: false };
+      tr.className = 'pending';
+    }
+    count();
+    refreshCodeBar();
+  });
+
+  body.querySelector('[data-role=apply]').onclick = async () => {
+    for (const g of ['base', 'prop'])
+      for (const [p, e] of Object.entries(statEdits[sid][g])) {
+        if (e.applied) continue;
+        const ok = await applyStat(sid, g, p, e.value);
+        if (ok) {
+          e.applied = true;
+          const inp = body.querySelector(`input[data-g="${g}"][data-p="${CSS.escape(p)}"]`);
+          if (inp) inp.closest('tr').className = 'applied';
+        }
+      }
+    count();
+    refreshCodeBar();
+  };
+  body.querySelector('[data-role=reset]').onclick = () => {
+    statEdits[sid] = { base: {}, prop: {} };
+    refreshCodeBar();
+    loadStats(d);
+  };
+}
+
+// Правка одного поля. Здоровье, урон и скорость — отдельными вызовами balance (они пересчитывают и живых юнитов),
+// остальное — balance.set / balance.setProp. Возвращает true, если игра приняла. Текст вызова уходит в консоль
+// страницы: так видно, как то же самое написать в моде.
+async function applyStat(sid, g, p, v) {
+  let fn, args;
+  if (g === 'base' && p === 'speed×') { fn = 'balance.setSpeed'; args = [sid, v]; }
+  else if (g === 'base' && p === 'maxhp') { fn = 'balance.setHP'; args = [sid, v]; }
+  else if (g === 'base' && /^weapon\[\d+\]\.damage$/.test(p)) { fn = 'balance.setDamage'; args = [sid, v, Number(p.match(/\d+/)[0])]; }
+  else if (g === 'base') { fn = 'balance.set'; args = [sid, p, v]; }
+  else { fn = 'balance.setProp'; args = [sid, p, v]; }
+  const r = await api(fn, ...args);
+  const shown = `${fn}(${args.map(a => typeof a === 'string' ? `"${a}"` : a).join(', ')})`;
+  say(r.ok ? shown : `${shown}: ${r.error}`, !r.ok);
+  return r.ok;
+}
+
 let lastKey = '';
 async function refreshSelection() {
   const sel = await api('units.selected');
   const box = document.getElementById('sel');
   if (!sel.ok) { box.innerHTML = `<div class="err">units.selected: ${esc(sel.error)}</div>`; return; }
-  const handles = (sel.value || []).slice(0, 8);   // больше восьми читать незачем
+  const list = Array.isArray(sel.value) ? sel.value : Object.values(sel.value || {});
+  const handles = list.slice(0, 8);   // больше восьми читать незачем
   const key = handles.join(',');
   if (key === lastKey) return;                     // выделение не менялось — не дёргаем игру
   lastKey = key;
   if (!handles.length) { box.innerHTML = '<div class="empty">Выдели что-нибудь в игре.</div>'; return; }
   box.innerHTML = (await Promise.all(handles.map(card))).join('');
   box.querySelectorAll('input').forEach(inp => inp.onchange = () => applyField(inp));
+  box.querySelectorAll('details.stats').forEach(d => d.addEventListener('toggle', () => { if (d.open) loadStats(d); }));
+  box.querySelectorAll('details.objf').forEach(d => d.addEventListener('toggle', () => { if (d.open) loadObjFields(d); }));
   box.querySelectorAll('[data-fn]').forEach(btn => btn.onclick = async () => {
     const h = Number(btn.dataset.h), sid = btn.dataset.sid, fn = btn.dataset.fn;
     // produce/cancel принимают количество, upgrade/cancelUpgrade — нет.
@@ -786,6 +1140,20 @@ ready().then(async () => {
   setInterval(refreshSelection, 400);   // выделение меняется мышью, опрашиваем
   refreshSelection();
 });
+
+// Нижняя панель с кодом.
+document.getElementById('codeCopy').onclick = () => {
+  const t = document.querySelector('#codeBar textarea');
+  t.focus(); t.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) {}
+  say(ok ? 'код скопирован' : 'выделено — Ctrl+C (копирование из страницы заблокировано)', !ok);
+};
+document.getElementById('codeClear').onclick = () => {
+  for (const k of Object.keys(statEdits)) delete statEdits[k];
+  refreshCodeBar();
+  lastKey = '';       // перерисовать карточки без пометок
+};
 </script>
 </body>
 </html>
