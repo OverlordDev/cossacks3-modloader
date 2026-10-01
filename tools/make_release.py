@@ -47,7 +47,7 @@ README = """Cossacks 3 Modloader {version}
 
 ЕСЛИ ЧТО-ТО СЛОМАЛОСЬ
 Пришлите разработчику:
-- modloader/modloader.log
+- modloader/modloader.log и modloader/modloader.debug.log
 - содержимое modloader/crashes (если игра вылетела)
 - что делали перед ошибкой.
 
