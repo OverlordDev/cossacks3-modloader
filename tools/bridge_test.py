@@ -41,6 +41,11 @@ CASES = [
     ("вложенная таблица", {"opts": {"level": 2}, "name": "озеро"}),
     ("ключ не-имя", {"1a": 5, "с пробелом": 6, "русский": 7}),
     ("строка с квадратными скобками", "a]]b"),
+    # Путь состояния кончается на "]": закрывающие длинные скобки склеивались с ней ("[3]]]"), и код не компилировался.
+    ("строка на «]»", "gPlayer[0].objbase[5][3]"),
+    ("строка из одной «]»", "]"),
+    ("строка на «]=»", "a]="),
+    ("строка с «]=]» внутри и на «]»", "x]=]y]"),
     ("пустая таблица", {}),
     ("пустой список", []),
 ]
@@ -91,6 +96,16 @@ def main():
             print("        " + (check.stderr or check.stdout).strip().splitlines()[-1])
             bad += 1
 
+    # Строка должна дойти в игру без искажений, а не просто скомпилироваться.
+    for (title, value), lua_text in zip(CASES, produced):
+        if not isinstance(value, str):
+            continue
+        same = subprocess.run([LUA, "-e", "assert(load(%s)() == %s)" % (lua_repr("return " + lua_text), lua_repr(value))],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if same.returncode != 0:
+            print("ПРОВАЛ: %s: строка исказилась на пути в Lua: %r -> %s" % (title, value, lua_text.replace("\n", "\\n")))
+            bad += 1
+
     if bad:
         print("\nне компилируется: %d из %d" % (bad, len(CASES)))
         return 1
@@ -101,7 +116,7 @@ def main():
 def lua_repr(text):
     """Строка Lua в длинных скобках — внутри нашего текста кавычки не экранируются."""
     eq = ""
-    while "]" + eq + "]" in text:
+    while "]" + eq + "]" in text + "]":   # + "]": текст на "]" склеился бы с закрывающими скобками
         eq += "="
     return "[" + eq + "[\n" + text + "]" + eq + "]"
 

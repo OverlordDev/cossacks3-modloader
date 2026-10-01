@@ -49,6 +49,12 @@ namespace WebUi
     // Клавиатура: страница может забрать её себе в режиме HUD и вернуть игре.
     void SetKeyboard(bool on);
     bool Keyboard();
+
+    // Игра не только получает клавиши сообщениями окна (их мы съедаем, пока ввод у страницы), но и сама опрашивает
+    // клавиатуру: GetAsyncKeyState / GetKeyState / GetKeyboardState. Пока страница держит клавиатуру, эти вызовы
+    // ИЗ КОДА ИГРЫ (cossacks.exe) видят все клавиши отпущенными — иначе цифры в поле страницы выбирают группы,
+    // а стрелки двигают камеру. Наши собственные вызовы (End, input.bind, ImGui) не затрагиваются.
+    bool InstallKeyHooks();
     void SetPassthrough(bool on);
     bool Passthrough();
 

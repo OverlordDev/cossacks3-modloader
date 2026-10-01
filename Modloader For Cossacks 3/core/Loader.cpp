@@ -108,6 +108,8 @@ DWORD WINAPI Loader::MainThread(LPVOID param)
     bool hooks = Hooks::Init();
     if (hooks)
     {
+        if (!WebUi::InstallKeyHooks())
+            LOG_WARN("WebUi key polling hooks failed to install (game may still see keys typed into a page)");
         if (!FrameStats::Install())
             LOG_WARN("FrameStats failed to install");
         if (!Checksum::Install()) // до вставок событий: лобби должно видеть хеш чистой игры

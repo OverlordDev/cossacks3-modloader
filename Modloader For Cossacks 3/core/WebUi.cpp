@@ -2,6 +2,7 @@
 #include "CrashHandler.h"
 #include "WebUi.h"
 #include "Console.h"
+#include "Hooks.h"
 #include "LuaHost.h"
 #include "ScriptRunner.h"
 #include "Ui.h"
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include <windowsx.h>
+#include <intrin.h>
 #include <gl/GL.h>
 
 // windows.h объявляет GetFirstChild/GetNextSibling макросами, а в CEF это методы классов.
@@ -107,7 +109,9 @@ function toLua(v) {
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'nil';
   if (typeof v === 'string') {
     let eq = '';
-    while (v.includes(']' + eq + ']')) eq += '=';
+    // v + ']': строка, оканчивающаяся на ']' (путь состояния gPlayer[0].objbase[5][3]), склеилась бы с закрывающими
+    // скобками — '[3]]]' — и закрыла строку раньше времени: код не компилировался.
+    while ((v + ']').includes(']' + eq + ']')) eq += '=';
     return '[' + eq + '[' + String.fromCharCode(10) + v + ']' + eq + ']';
   }
   if (Array.isArray(v)) return '{' + v.map(toLua).join(', ') + '}';
@@ -1054,6 +1058,15 @@ bool WebUi::OnWndProc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
     CefMouseEvent mouse;
     mouse.modifiers = Modifiers();
 
+    // Delphi (VCL) перед обычной доставкой клавиши шлёт ЕЁ КОПИЮ активному элементу формы: CN_BASE ($BC00) + WM_KEYDOWN /
+    // WM_KEYUP / WM_CHAR / WM_SYSKEYDOWN / WM_SYSKEYUP / WM_SYSCHAR = $BD00, $BD01, $BD02, $BD04, $BD05, $BD06
+    // (TApplication.IsKeyMsg -> Control.Perform(CN_KEYDOWN...)). Форма игры разбирает горячие клавиши именно там, поэтому
+    // одного съедания WM_KEYDOWN мало: цифры выбирали группы, а буквы включали команды, пока в поле страницы шёл ввод.
+    // Ответ 0 = «не обработано»: тогда VCL пойдёт дальше обычным путём (TranslateMessage/DispatchMessage), и до нашего
+    // перехвата дойдёт настоящий WM_KEYDOWN.
+    if (msg >= 0xBD00 && msg <= 0xBD06 && msg != 0xBD03 && (!g_passthrough || g_textFocus || g_keyboard))
+        return true;
+
     // HUD: над прозрачным местом ввод уходит в игру. Движение мыши странице всё равно
     // показываем (иначе подсветка кнопок «залипнет»), но игре его тоже отдаём.
     if (g_passthrough)
@@ -1208,4 +1221,77 @@ void WebUi::Shutdown()
         LOG_WARN("[web] the game is not rendering — CEF was left running");
     CloseHandle(g_shutdownDone);
     g_shutdownDone = nullptr;
+}
+
+// ---------- опрос клавиатуры игрой ----------
+namespace
+{
+    using GetAsyncKeyState_t = SHORT(WINAPI*)(int);
+    using GetKeyState_t = SHORT(WINAPI*)(int);
+    using GetKeyboardState_t = BOOL(WINAPI*)(PBYTE);
+    GetAsyncKeyState_t oGetAsyncKeyState = nullptr;
+    GetKeyState_t oGetKeyState = nullptr;
+    GetKeyboardState_t oGetKeyboardState = nullptr;
+
+    // Мышь (1, 2, 4, 5, 6) не трогаем: клик по панели инспектора и так решает страница, а игре кнопки нужны.
+    bool IsMouseVk(int vk)
+    {
+        return vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2;
+    }
+
+    // Клавиатура у страницы: она сама попросила (game.keyboard) или CEF сказал, что в фокусе поле ввода.
+    bool PageHoldsKeyboard()
+    {
+        return g_state.load() == State::Running && (g_keyboard.load() || g_textFocus.load());
+    }
+
+    // Вызывает ли эту функцию код самой игры (exe), а не мы, CEF или система.
+    bool CalledByGame(void* returnAddress)
+    {
+        static const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        static const uintptr_t size = [] {
+            auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            return static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+        }();
+        uintptr_t a = reinterpret_cast<uintptr_t>(returnAddress);
+        return a >= base && a < base + size;
+    }
+
+    SHORT WINAPI hkGetAsyncKeyState(int vk)
+    {
+        Hooks::InFlight inFlight;
+        SHORT r = oGetAsyncKeyState(vk);
+        if (r && !IsMouseVk(vk) && PageHoldsKeyboard() && CalledByGame(_ReturnAddress()))
+            return 0;
+        return r;
+    }
+
+    SHORT WINAPI hkGetKeyState(int vk)
+    {
+        Hooks::InFlight inFlight;
+        SHORT r = oGetKeyState(vk);
+        if (r && !IsMouseVk(vk) && PageHoldsKeyboard() && CalledByGame(_ReturnAddress()))
+            return 0;
+        return r;
+    }
+
+    BOOL WINAPI hkGetKeyboardState(PBYTE state)
+    {
+        Hooks::InFlight inFlight;
+        BOOL ok = oGetKeyboardState(state);
+        if (ok && state && PageHoldsKeyboard() && CalledByGame(_ReturnAddress()))
+            for (int vk = 0; vk < 256; ++vk)
+                if (!IsMouseVk(vk))
+                    state[vk] = 0;
+        return ok;
+    }
+}
+
+bool WebUi::InstallKeyHooks()
+{
+    bool ok = Hooks::CreateApi(L"user32.dll", "GetAsyncKeyState", &hkGetAsyncKeyState, &oGetAsyncKeyState);
+    ok &= Hooks::CreateApi(L"user32.dll", "GetKeyState", &hkGetKeyState, &oGetKeyState);
+    ok &= Hooks::CreateApi(L"user32.dll", "GetKeyboardState", &hkGetKeyboardState, &oGetKeyboardState);
+    return ok;
 }
