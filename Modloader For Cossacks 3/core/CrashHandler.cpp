@@ -392,7 +392,7 @@ namespace
         r << "\n--- Последние строки лога ---\n";
         std::vector<std::string> recent = Console::Recent(60);
         if (recent.empty())
-            r << "  (лог занят в момент сбоя — смотрите modloader.log)\n";
+            r << "  (лог занят в момент сбоя — смотрите modloader.debug.log)\n";
         for (const std::string& line : recent)
             r << "  " << line << "\n";
 

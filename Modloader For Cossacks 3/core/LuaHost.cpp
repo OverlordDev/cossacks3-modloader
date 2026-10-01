@@ -2318,7 +2318,7 @@ end
                     if (why.empty())
                         continue;
                     m.error = "requires mod '" + id + "', which " + why;
-                    LOG_ERROR("[lua] mod '%s' skipped: %s", m.folder.c_str(), m.error.c_str());
+                    LOG_ERROR("Мод «%s» не загружен: %s", m.folder.c_str(), m.error.c_str());
                     changed = true;
                     break;
                 }
@@ -2591,7 +2591,7 @@ end
             mod.folder = ToUtf8(dir.filename());
             if (!ReadManifest(mod))
             {
-                LOG_ERROR("[lua] mod '%s' skipped: %s", mod.folder.c_str(), mod.error.c_str());
+                LOG_ERROR("Мод «%s» не загружен: %s", mod.folder.c_str(), mod.error.c_str());
                 g_mods.push_back(std::move(mod));
                 continue;
             }
@@ -2603,7 +2603,7 @@ end
             if (duplicate)
             {
                 mod.error = "duplicate id";
-                LOG_ERROR("[lua] mod '%s' skipped: id '%s' is already used", mod.folder.c_str(), mod.id.c_str());
+                LOG_ERROR("Мод «%s» не загружен: id '%s' уже занят другим модом (id в manifest.lua у каждого мода свой)", mod.folder.c_str(), mod.id.c_str());
             }
             g_mods.push_back(std::move(mod));
         }
@@ -2626,13 +2626,13 @@ end
             if (!ok)
                 Detach(mod);
             else
-                LOG_INFO("[lua] loaded %s %s (%s) [%s]", mod.id.c_str(), mod.version.c_str(), mod.name.c_str(),
+                Console::Note("Мод «%s» %s загружен (%s) [%s]", mod.name.c_str(), mod.version.c_str(), mod.id.c_str(),
                          mod.shared ? "shared" : mod.entry[Client].empty() && mod.entry[Server].empty() ? "data"
                          : mod.entry[Client].empty() ? "server" : mod.entry[Server].empty() ? "client" : "client+server");
         }
 
         size_t loaded = std::count_if(g_mods.begin(), g_mods.end(), [](const Mod& m) { return m.loaded; });
-        LOG_INFO("[lua] %zu of %zu mod(s) loaded from %s", loaded, g_mods.size(), ToUtf8(root).c_str());
+        Console::Note("Модов загружено: %zu из %zu (остальные выключены или с ошибкой). Папка: %s", loaded, g_mods.size(), ToUtf8(root).c_str());
     }
 
     bool ModifiersMatch(const Bind& b)
