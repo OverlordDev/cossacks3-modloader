@@ -42,6 +42,19 @@ namespace PostFx
     bool Get(int index, const std::string& field, Value* out, std::string* error);
     bool Set(int index, const std::string& field, const Value& value, std::string* error);
 
+    // Состояние конвейера: если он выключен, ползунки пресета ничего не покажут на экране.
+    struct Status
+    {
+        bool valid = false;
+        int hdrType = 0;          // дерево рендера +14Dh: 1 — псевдо-HDR (нужен для всех пост-эффектов)
+        bool hardware = false;    // TXPHDR.GetHDRSupport: видеокарта и расширения GL это тянут
+        bool phdrEnabled = false; // TXPHDR +40h: копия поля Enabled текущего пресета
+        bool presetEnabled = false;
+    };
+    Status GetStatus();
+    // Включить псевдо-HDR у дерева рендера (то же, что делает настройка HDRType в игре).
+    bool EnableHdrPipeline();
+
     // Перелить пресет в шейдеры. Без этого записанные поля не видны на экране.
     bool Apply(int index, std::string* error);
 }

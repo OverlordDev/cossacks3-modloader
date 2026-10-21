@@ -1,0 +1,58 @@
+--- step5/api/38_orders.lua	2026-10-08 21:54:39.083256700 +0300
++++ ../../api/38_orders.lua	2026-10-08 21:56:07.713245900 +0300
+@@ -26,6 +26,38 @@
+ 
+ orders = {}
+ 
++-- В какой state machine исполняются приказы. По умолчанию — GUI (game.exec): проверено в игре. План Б
++-- (CPP_FIX_REPORT.md §3) — игровая машина партии: orders.useMapSm = true шлёт приказы через game.execIn("map", ...).
++-- В игре НЕ проверено, поэтому по умолчанию выключено. Если map-машина недоступна или код в ней не компилируется,
++-- приказ уходит прежним путём (game.exec), а после orders.MAP_FAIL_LIMIT неудач подряд флаг сам снимается;
++-- orders.mapStats() показывает счётчики. Ошибки выполнения (не компиляции) на запасной путь НЕ уводятся:
++-- приказ мог уже примениться, и второй вызов поставил бы его в очередь дважды.
++orders.useMapSm = false
++orders.MAP_FAIL_LIMIT = 3
++local mapOk, mapFallbacks, mapFailRun, mapLastError = 0, 0, 0, nil
++
++local function run(code, arg)
++    if orders.useMapSm and game.execIn then
++        local ok, err = pcall(game.execIn, "map", code, arg)
++        if ok then
++            mapOk, mapFailRun = mapOk + 1, 0
++            return
++        end
++        local msg = tostring(err)
++        local retryable = msg:find("does not compile", 1, true) or msg:find("not available", 1, true)
++                          or msg:find("no active game", 1, true)
++        if not retryable then error(err, 0) end
++        mapFallbacks, mapFailRun, mapLastError = mapFallbacks + 1, mapFailRun + 1, msg
++        if mapFailRun >= orders.MAP_FAIL_LIMIT then orders.useMapSm = false end
++    end
++    game.exec(code, arg)
++end
++
++-- { ok = исполнено в map-машине, fallbacks = ушло на game.exec, enabled = флаг сейчас, lastError = последняя причина }.
++function orders.mapStats()
++    return { ok = mapOk, fallbacks = mapFallbacks, enabled = orders.useMapSm, lastError = mapLastError }
++end
++
+ local function needServer(where)
+     if not game.exec then
+         error("orders." .. where .. ": only server/shared scripts can order units", 3)
+@@ -88,7 +120,7 @@
+         "_unit_AddOrder(h, %s, trg, f1/1000, f2/1000, f3/1000, f4/1000, f5/1000, f6/1000, " ..
+         "i1, i2, i3, i4, i5, cl <> 0, fi <> 0);",
+         typeName)
+-    game.exec(code, table.concat({ h, trg,
++    run(code, table.concat({ h, trg,
+         scaled(f[1]), scaled(f[2]), scaled(f[3]), scaled(f[4]), scaled(f[5]), scaled(f[6]),
+         ints[1], ints[2], ints[3], ints[4], ints[5],
+         clear == false and 0 or 1, first == true and 1 or 0 }, "|"))
+@@ -191,6 +223,6 @@
+     local code = full and "var s : String = ML_ARG; _unit_FullClearOrders(StrToInt(s));"
+                      or "var s : String = ML_ARG; _unit_ClearOrders(StrToInt(s));"
+     for _, h in ipairs(each(units)) do
+-        game.exec(code, tostring(checkHandle(h)))
++        run(code, tostring(checkHandle(h)))
+     end
+ end

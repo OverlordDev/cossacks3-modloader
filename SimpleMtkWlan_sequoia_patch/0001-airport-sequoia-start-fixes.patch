@@ -1,0 +1,898 @@
+diff --git a/experimental/AirportMtkWlan/AirportMtkWlan.cpp b/experimental/AirportMtkWlan/AirportMtkWlan.cpp
+index edac4b4..3b135a9 100644
+--- a/experimental/AirportMtkWlan/AirportMtkWlan.cpp
++++ b/experimental/AirportMtkWlan/AirportMtkWlan.cpp
+@@ -22,14 +22,41 @@ OSDefineMetaClassAndStructors(CTimeout, OSObject)
+ IO80211WorkQueue *_fWorkloop;
+ IOCommandGate *_fCommandGate;
+ 
+-void AirportMtkWlan::releaseAll()
++/* адреса ядра x86_64 macOS лежат в верхней половине канонического пространства (>= 0xffffff80_00000000) */
++static inline bool mtkLooksLikeKernelPtr(const void *p)
+ {
+-    OSSafeReleaseNULL(driverLogPipe);
+-    OSSafeReleaseNULL(driverDataPathPipe);
+-    OSSafeReleaseNULL(driverSnapshotsPipe);
++    return (uint64_t)(uintptr_t)p >= 0xffffff8000000000ULL;
++}
++
++void AirportMtkWlan::releaseCCLogs()
++{
++    /* порядок как в рабочей сборке laobamac/itlwm: сначала потребители pipe-ов (репортёр, потоки, логгер),
++       потом stopPipe() только для реально стартованных pipe-ов, потом сами pipe-ы.
++       Безопасно вызывать повторно и при частично созданных объектах. */
+     OSSafeReleaseNULL(driverFaultReporter);
++    OSSafeReleaseNULL(driverCoreFaultReporter);
+     OSSafeReleaseNULL(driverFaultStream);
+     OSSafeReleaseNULL(driverLogStream);
++    if (driverSnapshotsPipeStarted && driverSnapshotsPipe) {
++        driverSnapshotsPipe->CCPipe::stopPipe();
++        driverSnapshotsPipeStarted = false;
++    }
++    if (driverDataPathPipeStarted && driverDataPathPipe) {
++        driverDataPathPipe->CCPipe::stopPipe();
++        driverDataPathPipeStarted = false;
++    }
++    if (driverLogPipeStarted && driverLogPipe) {
++        driverLogPipe->CCPipe::stopPipe();
++        driverLogPipeStarted = false;
++    }
++    OSSafeReleaseNULL(driverLogPipe);
++    OSSafeReleaseNULL(driverDataPathPipe);
++    OSSafeReleaseNULL(driverSnapshotsPipe);
++}
++
++void AirportMtkWlan::releaseAll()
++{
++    releaseCCLogs();
+     if (fHalService) {
+         fHalService->release();
+         fHalService = NULL;
+@@ -146,7 +173,22 @@ initCCLogs()
+     driverLogOptions.log_policy = 0;
+     driverLogPipe = CCPipe::withOwnerNameCapacity(this, "com.laobamac.AirportMtkWlan", "DriverLogs", &driverLogOptions);
+     XYLog("%s driverLogPipeRet %d\n", __FUNCTION__, driverLogPipe != NULL);
+-    
++    /* Фабрика withOwnerNameCapacity только инициализирует pipe; event source-ы создаёт startPipe().
++       Квалифицированный вызов CCPipe::startPipe() - как в рабочей сборке laobamac/itlwm (WCL),
++       чтобы не идти через виртуальный слот устаревшего заголовка. Без startPipe() логгер/репортёр
++       Family работают с pipe-ом без источников событий. */
++    if (!driverLogPipe || !getWorkLoop()) {
++        XYLog("%s driverLogPipe %p workloop %p\n", __FUNCTION__, driverLogPipe, getWorkLoop());
++        releaseCCLogs();
++        return false;
++    }
++    driverLogPipeStarted = driverLogPipe->CCPipe::startPipe();
++    XYLog("%s driverLogPipeStarted %d\n", __FUNCTION__, driverLogPipeStarted);
++    if (!driverLogPipeStarted) {
++        releaseCCLogs();
++        return false;
++    }
++
+     memset(&driverLogOptions, 0, sizeof(driverLogOptions));
+     driverLogOptions.pipe_type = 0;
+     driverLogOptions.log_data_type = 0;
+@@ -161,7 +203,17 @@ initCCLogs()
+     driverLogOptions.log_policy = 0;
+     driverDataPathPipe = CCPipe::withOwnerNameCapacity(this, "com.laobamac.AirportMtkWlan", "DatapathEvents", &driverLogOptions);
+     XYLog("%s driverDataPathPipeRet %d\n", __FUNCTION__, driverDataPathPipe != NULL);
+-    
++    if (!driverDataPathPipe) {
++        releaseCCLogs();
++        return false;
++    }
++    driverDataPathPipeStarted = driverDataPathPipe->CCPipe::startPipe();
++    XYLog("%s driverDataPathPipeStarted %d\n", __FUNCTION__, driverDataPathPipeStarted);
++    if (!driverDataPathPipeStarted) {
++        releaseCCLogs();
++        return false;
++    }
++
+     memset(&driverLogOptions, 0, sizeof(driverLogOptions));
+     driverLogOptions.pipe_type = 0x200000001;
+     driverLogOptions.log_data_type = 2;
+@@ -171,28 +223,61 @@ initCCLogs()
+     driverLogOptions.pipe_size = 128;
+     driverSnapshotsPipe = CCPipe::withOwnerNameCapacity(this, "com.laobamac.AirportMtkWlan", "StateSnapshots", &driverLogOptions);
+     XYLog("%s driverSnapshotsPipeRet %d\n", __FUNCTION__, driverSnapshotsPipe != NULL);
+-    
+-    /* логгер контроллера: Family берёт его через getLogger() в createIOReporters (без него start() падает) */
+-    CCStreamOptions logStreamOptions = { 0 };
+-    logStreamOptions.stream_type = 0;
+-    logStreamOptions.console_level = 0xFFFFFFFFFFFFFFFF;
+-    CCStream *logStream = CCStream::withPipeAndName(driverLogPipe, "DriverLogs", &logStreamOptions);
++    if (!driverSnapshotsPipe) {
++        releaseCCLogs();
++        return false;
++    }
++    driverSnapshotsPipeStarted = driverSnapshotsPipe->CCPipe::startPipe();
++    XYLog("%s driverSnapshotsPipeStarted %d\n", __FUNCTION__, driverSnapshotsPipeStarted);
++    if (!driverSnapshotsPipeStarted) {
++        releaseCCLogs();
++        return false;
++    }
++
++    /* логгер контроллера: Family берёт его через getLogger() в createIOReporters (без него start() падает).
++       Параметры потока как в рабочей сборке: пустые CCStreamOptions, имя - любое. */
++    CCStreamOptions logStreamOptions;
++    memset(&logStreamOptions, 0, sizeof(logStreamOptions));
++    CCStream *logStream = CCStream::withPipeAndName(driverLogPipe, "AirportMtkWlan", &logStreamOptions);
+     driverLogStream = OSDynamicCast(CCLogStream, logStream);
+     if (!driverLogStream && logStream)
+         logStream->release();
+     XYLog("%s driverLogStream %p (raw %p)\n", __FUNCTION__, driverLogStream, logStream);
++    if (!driverLogStream) {
++        releaseCCLogs();
++        return false;
++    }
+ 
+-    /* репортёр сбоев: CCFaultReporter::withStreamWorkloop(CCDataStream*, IOWorkLoop*), как в драйверах Apple */
+-    CCStreamOptions faultReportOptions = { 0 };
++    /* репортёр сбоев. Рабочая сборка делает ТРИ шага, а не один:
++         1) CCStream (stream_type 1) поверх snapshots-pipe  -> CCDataStream
++         2) CCFaultReporter::withStreamWorkloop(dataStream, workloop)
++         3) IO80211FaultReporter::allocWithParams(core)     -> именно он отдаётся из getFaultReporterFromDriver()
++       и проверяет OSDynamicCast(CommonFaultReporter, ...). Раньше здесь отдавался результат шага 2. */
++    CCStreamOptions faultReportOptions;
++    memset(&faultReportOptions, 0, sizeof(faultReportOptions));
+     faultReportOptions.stream_type = 1;
+     faultReportOptions.console_level = 0xFFFFFFFFFFFFFFFF;
+     driverFaultStream = CCStream::withPipeAndName(driverSnapshotsPipe, "FaultReporter", &faultReportOptions);
+     CCDataStream *dataStream = driverFaultStream ? OSDynamicCast(CCDataStream, driverFaultStream) : NULL;
+     XYLog("%s driverFaultStream %p dataStream %p\n", __FUNCTION__, driverFaultStream, dataStream);
+-    if (dataStream)
+-        driverFaultReporter = CCFaultReporter::withStreamWorkloop(dataStream, _fWorkloop);
++    if (!dataStream || !_fWorkloop) {
++        releaseCCLogs();
++        return false;
++    }
++    driverCoreFaultReporter = CCFaultReporter::withStreamWorkloop(dataStream, _fWorkloop);
++    XYLog("%s driverCoreFaultReporter %p\n", __FUNCTION__, driverCoreFaultReporter);
++    if (!driverCoreFaultReporter) {
++        releaseCCLogs();
++        return false;
++    }
++    driverFaultReporter = IO80211FaultReporter::allocWithParams(driverCoreFaultReporter);
+     XYLog("%s driverFaultReporterRet %p\n", __FUNCTION__, driverFaultReporter);
+-    return driverLogPipe && driverDataPathPipe && driverSnapshotsPipe && driverLogStream && driverFaultReporter;
++    if (!driverFaultReporter || !OSDynamicCast(CommonFaultReporter, driverFaultReporter)) {
++        XYLog("%s fault reporter is not a CommonFaultReporter\n", __FUNCTION__);
++        releaseCCLogs();
++        return false;
++    }
++    return true;
+ }
+ 
+ extern "C" void mtk_ringlog_start(IOService *svc);
+@@ -225,10 +310,11 @@ bool AirportMtkWlan::start(IOService *provider)
+     }
+     if (!super::start(provider)) {
+         XYLog("IO80211Controller::start failed\n");
++        releaseCCLogs();    /* pipe-ы уже стартованы initCCLogs(), stop() для неудавшегося start() не вызовется */
+         return false;
+     }
+     XYLog("start: stage1 super::start OK\n");
+-    if (mtkStage == 1) { XYLog("MtkStage 1 reached\n"); super::stop(provider); return false; }
++    if (mtkStage == 1) { XYLog("MtkStage 1 reached\n"); super::stop(provider); releaseCCLogs(); return false; }
+     pciNub->setBusMasterEnable(true);
+     pciNub->setIOEnable(true);
+     pciNub->setMemoryEnable(true);
+@@ -331,7 +417,9 @@ bool AirportMtkWlan::start(IOService *provider)
+     }
+     XYLog("start: stage8 family attachInterface ok\n");
+     MTK_STAGE_STOP(5, 1, 1);
+-    if (!IONetworkController::attachInterface((IONetworkInterface **)&bsdInterface, true)) {
++    /* false: BSD-интерфейс пока не регистрируем в IORegistry, registerService() - в finishStart() после старта
++       Skywalk-интерфейса (так в рабочей сборке laobamac/itlwm, ветка AIRPORT_WCL). */
++    if (!IONetworkController::attachInterface((IONetworkInterface **)&bsdInterface, false)) {
+         XYLog("attach to IONetworkController interface fail\n");
+         super::stop(provider);
+         releaseAll();
+@@ -346,15 +434,55 @@ bool AirportMtkWlan::start(IOService *provider)
+         releaseAll();
+         return false;
+     }
++    /* Ключевое исправление. start() Skywalk-интерфейса читает fRegistrationInfo из ExpansionData, а
++       initRegistrationInfo() заполняет только локальную структуру. Рабочая Sequoia-сборка
++       (laobamac/itlwm AirportItlwmV2.cpp, ветка AIRPORT_WCL) копирует её в оба ExpansionData вручную.
++       Смещения полей 0xb8/0x108 см. IOSkywalkNetworkInterface.h / IOSkywalkEthernetInterface.h. */
++    IOSkywalkNetworkInterface::ExpansionData *expNet = fNetIf->mExpansionData;
++    IOSkywalkEthernetInterface::ExpansionData *expEth = fNetIf->mExpansionData2;
++    XYLog("start: mExpansionData=%p mExpansionData2=%p pre-reg=%p/%p\n", expNet, expEth,
++          expNet ? expNet->fRegistrationInfo : NULL, expEth ? expEth->fRegistrationInfo : NULL);
++    /* защита: указатель обязан быть адресом ядра; иначе смещение не совпало с этой версией Family -
++       лучше остановиться с понятным логом, чем получить панику внутри Apple-кода */
++    if (!mtkLooksLikeKernelPtr(expNet) || !mtkLooksLikeKernelPtr(expEth)) {
++        XYLog("start: ExpansionData pointers are not kernel addresses - ABI offset mismatch, abort\n");
++        super::stop(provider);
++        releaseAll();
++        return false;
++    }
++    expNet->fRegistrationInfo = (IOSkywalkNetworkInterface::RegistrationInfo *)IOMalloc(sizeof(IOSkywalkNetworkInterface::RegistrationInfo));
++    expEth->fRegistrationInfo = (IOSkywalkEthernetInterface::RegistrationInfo *)IOMalloc(sizeof(IOSkywalkEthernetInterface::RegistrationInfo));
++    if (!expNet->fRegistrationInfo || !expEth->fRegistrationInfo) {
++        XYLog("start: IOMalloc for RegistrationInfo failed\n");
++        super::stop(provider);
++        releaseAll();
++        return false;
++    }
++    memcpy(expNet->fRegistrationInfo, &registInfo, sizeof(registInfo));
++    memcpy(expEth->fRegistrationInfo, &registInfo, sizeof(registInfo));
++    XYLog("start: stage10a registration info installed\n");
+     if (fNetIf->getInterfaceRole() == 1)
+         fNetIf->deferBSDAttach(true);
+     XYLog("start: stage10 before iface start\n");
+     MTK_STAGE_STOP(7, 1, 1);
+-    /* Запуск интерфейса Family роняет ядро на самой ранней стадии загрузки (журнал паники не успевает сохраниться).
+-       Откладываем fNetIf->start() на MtkDelaySec секунд (по умолчанию 90), когда система и диск уже живы:
+-       если упадёт, останется .panic с бектрейсом. */
++    /* MtkDelaySec (ключ Info.plist):
++         0   - fNetIf->start() синхронно, как в рабочей сборке; при неудаче start() возвращает false;
++         >0  - отложенный старт через thread_call (отладочный режим: если ядро упадёт, к этому моменту диск уже
++               жив и останется .panic с бектрейсом). По умолчанию 90, как было до этой правки. */
+     OSNumber *delayProp = OSDynamicCast(OSNumber, getProperty("MtkDelaySec"));
+     unsigned int delaySec = delayProp ? delayProp->unsigned32BitValue() : 90;
++    if (delaySec == 0) {
++        XYLog("start: stage11 synchronous fNetIf->start()\n");
++        if (!fNetIf->start(this)) {
++            XYLog("start: fNetIf->start() failed\n");
++            super::stop(provider);
++            releaseAll();
++            return false;
++        }
++        XYLog("start: stage12 iface start OK\n");
++        finishStart();
++        return true;
++    }
+     ifStartCall = thread_call_allocate(ifStartTrampoline, (thread_call_param_t)this);
+     if (!ifStartCall) {
+         XYLog("thread_call_allocate failed\n");
+@@ -382,11 +510,24 @@ void AirportMtkWlan::delayedInterfaceStart()
+     XYLog("delayed: fNetIf->start() begin\n");
+     bool ok = fNetIf->start(this);
+     XYLog("delayed: fNetIf->start() returned %d\n", ok);
++    if (!ok) {
++        /* раньше здесь всё равно вызывался registerService(); при неудаче старта интерфейса его не регистрируем */
++        XYLog("delayed: interface start failed, controller is not registered\n");
++        return;
++    }
++    finishStart();
++    XYLog("delayed: registerService done\n");
++}
++
++void AirportMtkWlan::finishStart()
++{
+     setLinkStatus(kIONetworkLinkValid);
+     if (TAILQ_EMPTY(&fHalService->get80211Controller()->ic_ess))
+         fHalService->get80211Controller()->ic_flags |= IEEE80211_F_AUTO_JOIN;
++    /* BSD-интерфейс присоединён с doRegister=false, регистрируем его здесь, потом сам контроллер */
++    if (bsdInterface)
++        bsdInterface->registerService();
+     registerService();
+-    XYLog("delayed: registerService done\n");
+ }
+ 
+ void AirportMtkWlan::stop(IOService *provider)
+@@ -442,6 +583,11 @@ IO80211WorkQueue *AirportMtkWlan::getWorkQueue() const
+     return _fWorkloop;
+ }
+ 
++IOWorkLoop *AirportMtkWlan::getWorkLoop() const
++{
++    return _fWorkloop;
++}
++
+ void *AirportMtkWlan::getFaultReporterFromDriver()
+ {
+     return driverFaultReporter;
+diff --git a/experimental/AirportMtkWlan/AirportMtkWlan.hpp b/experimental/AirportMtkWlan/AirportMtkWlan.hpp
+index cf95ef4..2d91bb8 100644
+--- a/experimental/AirportMtkWlan/AirportMtkWlan.hpp
++++ b/experimental/AirportMtkWlan/AirportMtkWlan.hpp
+@@ -105,6 +105,9 @@ public:
+     void disableAdapter(IONetworkInterface *netif);
+     bool initCCLogs();
+     
++    /* Sequoia: рабочая сборка (laobamac/itlwm AirportItlwmV2.cpp) переопределяет и getWorkLoop(),
++       возвращая очередь wrapper-а; иначе Family берёт собственный workloop, а не тот, на котором висит command gate. */
++    virtual IOWorkLoop *getWorkLoop() const override;
+     virtual IO80211WorkQueue *getWorkQueue() const override;
+     virtual bool requiresExplicitMBufRelease() override {
+         return false;
+@@ -251,7 +254,16 @@ public:
+     
+     CCLogStream *driverLogStream;
+     CCStream *driverFaultStream;
+-    CCFaultReporter *driverFaultReporter;
++    CCFaultReporter *driverCoreFaultReporter;     /* CCFaultReporter::withStreamWorkloop */
++    IO80211FaultReporter *driverFaultReporter;    /* обёртка, её отдаёт getFaultReporterFromDriver() */
++
++    /* pipe-ы надо стартовать (CCPipe::startPipe) и останавливать только если старт удался */
++    bool driverLogPipeStarted;
++    bool driverDataPathPipeStarted;
++    bool driverSnapshotsPipeStarted;
++
++    void finishStart();     /* общий хвост start(): link status, auto-join, registerService() */
++    void releaseCCLogs();   /* CC-логгеры/репортёр/pipe-ы: stopPipe() только для стартованных, затем release */
+ };
+ 
+ #endif /* AirportMtkWlan_hpp */
+diff --git a/experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.cpp b/experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.cpp
+index 3800cbe..f227e75 100644
+--- a/experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.cpp
++++ b/experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.cpp
+@@ -11,6 +11,19 @@
+ #include <sys/_if_ether.h>
+ #include <net80211/ieee80211_var.h>
+ 
++#include <IOKit/IOCommandGate.h>
++
++/* Sequoia 15.2+: схема присоединения BSD-интерфейса из рабочей сборки laobamac/itlwm (ветка AIRPORT_WCL):
++     - перед super::attachToDataLinkLayer() обязательно setInterfaceSubType(3);
++     - prepareBSDInterface() выполняется ВНУТРИ gate очереди IO80211 (queue->inGate() && !queue->onThread()).
++   Если setInterfaceSubType() не компилируется с вашим MacKernelSDK, сборка идёт так:
++       -DMTK_SEQUOIA_BSD_ATTACH=0   (старое поведение, как до этой правки) */
++#ifndef MTK_SEQUOIA_BSD_ATTACH
++#define MTK_SEQUOIA_BSD_ATTACH 1
++#endif
++
++extern IOCommandGate *_fCommandGate;
++
+ #define super IOEthernetInterface
+ OSDefineMetaClassAndStructors(AirportMtkWlanEthernetInterface, IOEthernetInterface);
+ 
+@@ -24,11 +37,32 @@ initWithSkywalkInterfaceAndProvider(IONetworkController *controller, IO80211Skyw
+     return ret;
+ }
+ 
++#if MTK_SEQUOIA_BSD_ATTACH
++IOReturn AirportMtkWlanEthernetInterface::
++prepareBSDGated(OSObject *, void *arg0, void *, void *, void *)
++{
++    AirportMtkWlanEthernetInterface *self = static_cast<AirportMtkWlanEthernetInterface *>(arg0);
++    IO80211Controller *controller = OSDynamicCast(IO80211Controller, self->getController());
++    IO80211WorkQueue *queue = controller ? controller->getWorkQueue() : NULL;
++    if (!queue || !queue->inGate() || queue->onThread()) {
++        XYLog("%s: not in the IO80211 work queue gate\n", __FUNCTION__);
++        return kIOReturnNotPermitted;
++    }
++    return self->interface->prepareBSDInterface(self->getIfnet(), 0);
++}
++#endif
++
+ IOReturn AirportMtkWlanEthernetInterface::
+ attachToDataLinkLayer( IOOptionBits options, void *parameter )
+ {
+     XYLog("%s\n", __FUNCTION__);
+     char infName[IFNAMSIZ];
++#if MTK_SEQUOIA_BSD_ATTACH
++    if (!setInterfaceSubType(3)) {
++        XYLog("%s: setInterfaceSubType(3) failed\n", __FUNCTION__);
++        return kIOReturnNotReady;
++    }
++#endif
+     IOReturn ret = super::attachToDataLinkLayer(options, parameter);
+     if (ret == kIOReturnSuccess && interface) {
+         UInt8 builtIn = 0;
+@@ -41,11 +75,27 @@ attachToDataLinkLayer( IOOptionBits options, void *parameter )
+         if (OSDynamicCast(IOEthernetController, getController())->getHardwareAddress(&addr) == kIOReturnSuccess)
+             setProperty(kIOMACAddress,  (void *) &addr,
+                         kIOEthernetAddressSize);
++#if MTK_SEQUOIA_BSD_ATTACH
++        ret = _fCommandGate ? _fCommandGate->runAction(prepareBSDGated, this) : kIOReturnNotReady;
++        if (ret != kIOReturnSuccess) {
++            XYLog("%s: prepareBSDInterface under gate failed 0x%x\n", __FUNCTION__, ret);
++            super::detachFromDataLinkLayer(options, parameter);
++            isAttach = false;
++            return ret;
++        }
++        isAttach = true;
++        interface->registerService();
++#else
+         interface->registerService();
+         interface->prepareBSDInterface(getIfnet(), 0);
++#endif
+ //        ret = bpf_attach(getIfnet(), DLT_RAW, 0x48, &AirportMtkWlanEthernetInterface::bpfOutputPacket, &AirportMtkWlanEthernetInterface::bpfTap);
+     }
++#if MTK_SEQUOIA_BSD_ATTACH
++    isAttach = (ret == kIOReturnSuccess);
++#else
+     isAttach = true;
++#endif
+     return ret;
+ }
+ 
+diff --git a/experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.hpp b/experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.hpp
+index 2cb4b0b..153b8db 100644
+--- a/experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.hpp
++++ b/experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.hpp
+@@ -47,6 +47,7 @@ public:
+     virtual IOService * getProvider( void ) const override;
+     
+ private:
++    static IOReturn prepareBSDGated(OSObject *, void *, void *, void *, void *);
+     IO80211SkywalkInterface *interface;
+     bool isAttach;
+ };
+diff --git a/experimental/AirportMtkWlan/AirportMtkWlanSkywalkInterface.cpp b/experimental/AirportMtkWlan/AirportMtkWlanSkywalkInterface.cpp
+index 85b1700..2bf574c 100644
+--- a/experimental/AirportMtkWlan/AirportMtkWlanSkywalkInterface.cpp
++++ b/experimental/AirportMtkWlan/AirportMtkWlanSkywalkInterface.cpp
+@@ -277,7 +277,24 @@ initWithController(IOService *provider)
+         return false;
+     this->fHalService = instance->fHalService;
+     this->scanSource = instance->scanSource;
+-    return ret;
++    /* Вторая инициализация. Рабочая Sequoia-сборка (laobamac/itlwm AirportItlwmSkywalkInterface::init) после
++       IO80211InfraInterface::init() вызывает ещё и виртуальный IO80211SkywalkInterface::init(provider, mac)
++       (слот 412), передавая постоянный MAC адаптера. Без неё Family остаётся без провайдера и MAC.
++       MAC к этому моменту известен: fHalService->attach() выполняется в start() раньше. */
++    IOEthernetAddress address;
++    memset(&address, 0, sizeof(address));
++    if (instance->getHardwareAddress(&address) != kIOReturnSuccess) {
++        XYLog("%s getHardwareAddress failed, MAC is not known yet\n", __PRETTY_FUNCTION__);
++        return false;
++    }
++    XYLog("%s MAC %02x:%02x:%02x:%02x:%02x:%02x\n", __PRETTY_FUNCTION__,
++          address.bytes[0], address.bytes[1], address.bytes[2],
++          address.bytes[3], address.bytes[4], address.bytes[5]);
++    if (!IO80211SkywalkInterface::init(provider, reinterpret_cast<ether_addr *>(&address))) {
++        XYLog("%s IO80211SkywalkInterface::init(provider, mac) failed\n", __PRETTY_FUNCTION__);
++        return false;
++    }
++    return true;
+ }
+ 
+ //ifnet_t AirportMtkWlanSkywalkInterface::
+diff --git a/experimental/build_airport.sh b/experimental/build_airport.sh
+index 73d86f4..487dacc 100755
+--- a/experimental/build_airport.sh
++++ b/experimental/build_airport.sh
+@@ -8,6 +8,9 @@ set -e
+ 
+ HERE="$(cd "$(dirname "$0")" && pwd)"
+ REPO="$(cd "$HERE/.." && pwd)"
++# статическая проверка порядка start() и раскладки ABI (см. check_airport_start.py); обходить не нужно,
++# она не требует ничего кроме python3 и отрабатывает за долю секунды
++python3 -I "$HERE/check_airport_start.py" "$REPO" || { echo "check_airport_start.py: правила нарушены, сборка остановлена"; exit 1; }
+ SEQ="$REPO/sequoia_build"
+ TGZ="$(mktemp -d)/source_stageB_vht80.tgz"
+ tar czf "$TGZ" -C "$REPO" SimpleMtkWlan mtk80211 include SimpleMtkWlan.xcodeproj
+diff --git a/experimental/check_airport_start.py b/experimental/check_airport_start.py
+new file mode 100644
+index 0000000..187f0e4
+--- /dev/null
++++ b/experimental/check_airport_start.py
+@@ -0,0 +1,233 @@
++#!/usr/bin/env python3
++"""Статическая проверка старта AirportMtkWlan (не требует macOS и компилятора).
++
++Проверяет то, что в рабочей Sequoia-сборке (laobamac/itlwm, ветка AIRPORT_WCL, 15.8 / 24H23) обязательно
++и что в этом порте раньше отсутствовало; каждое правило привязано к причине. Запуск:
++
++    python3 -I experimental/check_airport_start.py [корень_репозитория]
++
++Код возврата 0 - все правила выполнены, 1 - нет. build_airport.sh вызывает этот скрипт перед компиляцией.
++Правило считается работающим только после того, как его намеренно сломали и увидели падение
++(см. experimental/check_airport_start_selftest.py).
++"""
++import os
++import re
++import sys
++
++
++def strip_comments(s):
++    s = re.sub(r"/\*.*?\*/", " ", s, flags=re.S)
++    return re.sub(r"//[^\n]*", " ", s)
++
++
++def strip_strings(s):
++    """Содержимое строковых литералов вырезается: токены в сообщениях XYLog не должны засчитываться как код."""
++    return re.sub(r'"(?:\\.|[^"\\\n])*"', '""', s)
++
++
++def read(root, rel):
++    with open(os.path.join(root, rel), encoding="utf-8") as f:
++        return f.read()
++
++
++def func_body(src, header_regex):
++    """Тело функции от строки заголовка до парной закрывающей скобки (комментарии уже вырезаны)."""
++    m = re.search(header_regex, src)
++    if not m:
++        return None
++    i = src.find("{", m.end())
++    if i < 0:
++        return None
++    depth = 0
++    for j in range(i, len(src)):
++        if src[j] == "{":
++            depth += 1
++        elif src[j] == "}":
++            depth -= 1
++            if depth == 0:
++                return src[i:j + 1]
++    return None
++
++
++class Checker:
++    def __init__(self):
++        self.errors = []
++        self.passed = 0
++
++    def ok(self, cond, rule, why):
++        if cond:
++            self.passed += 1
++        else:
++            self.errors.append("НАРУШЕНО: %s\n    почему важно: %s" % (rule, why))
++
++
++def hexval(s):
++    return int(s, 16)
++
++
++def check(root):
++    c = Checker()
++    ctl_rel = "experimental/AirportMtkWlan/AirportMtkWlan.cpp"
++    hpp_rel = "experimental/AirportMtkWlan/AirportMtkWlan.hpp"
++    sw_rel = "experimental/AirportMtkWlan/AirportMtkWlanSkywalkInterface.cpp"
++    eth_rel = "experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.cpp"
++    inc = "experimental/include/Sequoia/"
++
++    ctl_s = strip_comments(read(root, ctl_rel))     # со строками: нужен ключ "MtkDelaySec"
++    ctl = strip_strings(ctl_s)
++    hpp = strip_strings(strip_comments(read(root, hpp_rel)))
++    sw = strip_strings(strip_comments(read(root, sw_rel)))
++    eth = strip_strings(strip_comments(read(root, eth_rel)))
++
++    # ---- 1. порядок start() ------------------------------------------------------------------
++    start = func_body(ctl, r"bool\s+AirportMtkWlan::start\s*\(\s*IOService\s*\*\s*provider\s*\)")
++    c.ok(start is not None, "AirportMtkWlan::start найден", "без тела start() остальные проверки бессмысленны")
++    if start is not None:
++        order = [
++            ("initCCLogs()", "CC-логгеры и fault reporter нужны Family до IO80211Controller::start() (иначе паника)"),
++            ("super::start(provider)", "базовый start контроллера"),
++            ("fHalService->attach(pciNub)", "MAC и прошивка должны быть известны до инициализации интерфейса"),
++            ("fNetIf->initWithController(this)", "двойная инициализация интерфейса (см. SkywalkInterface.cpp)"),
++            ("fNetIf->attach(this)", "attach интерфейса к контроллеру"),
++            ("attachInterface(fNetIf, this)", "регистрация Skywalk-интерфейса в Family"),
++            ("IONetworkController::attachInterface(", "создание BSD-интерфейса"),
++            ("fNetIf->initRegistrationInfo(", "заполнение локальной RegistrationInfo"),
++            ("expNet->fRegistrationInfo =", "ExpansionData сети: start() Family читает это поле"),
++            ("expEth->fRegistrationInfo =", "ExpansionData Ethernet: start() Family читает это поле"),
++            ("fNetIf->deferBSDAttach(true)", "отложенная регистрация BSD, как в рабочей сборке"),
++            ("fNetIf->start(this)", "запуск интерфейса Family строго после заполнения ExpansionData"),
++        ]
++        pos = -1
++        for token, why in order:
++            p = start.find(token, pos + 1)
++            c.ok(p >= 0, "в start() есть и стоит по порядку: %s" % token, why)
++            if p >= 0:
++                pos = p
++            else:
++                break
++        d = start.find("fNetIf->deferBSDAttach(true)")
++        early = [m.start() for m in re.finditer(re.escape("fNetIf->start(this)"), start) if d < 0 or m.start() < d]
++        c.ok(not early, "fNetIf->start(this) нигде не вызывается раньше заполнения ExpansionData",
++             "ранний вызов даёт то же разыменование NULL внутри Family")
++        c.ok(re.search(r"IONetworkController::attachInterface\(\s*\(IONetworkInterface\s*\*\*\)\s*&bsdInterface\s*,\s*false\s*\)", start) is not None,
++             "BSD-интерфейс присоединяется с doRegister=false",
++             "рабочая сборка регистрирует BSD-интерфейс отдельно, после старта Skywalk-интерфейса (finishStart)")
++        c.ok("mtkLooksLikeKernelPtr(expNet)" in start and "mtkLooksLikeKernelPtr(expEth)" in start,
++             "указатели ExpansionData проверяются перед записью",
++             "при несовпадении смещения ABI запись по чужому адресу даёт панику без диагностики")
++        start_s = func_body(ctl_s, r"bool\s+AirportMtkWlan::start\s*\(\s*IOService\s*\*\s*provider\s*\)") or ""
++        c.ok("MtkDelaySec" in start_s and re.search(r"delaySec\s*==\s*0", start) is not None,
++             "есть синхронный путь старта интерфейса (MtkDelaySec == 0)",
++             "именно он соответствует рабочей сборке; отложенный режим - только отладочный")
++
++    # ---- 2. initCCLogs() ---------------------------------------------------------------------
++    cc = func_body(ctl, r"bool\s+AirportMtkWlan::\s*initCCLogs\s*\(\s*\)")
++    c.ok(cc is not None, "AirportMtkWlan::initCCLogs найден", "без него нет логгера/репортёра")
++    if cc is not None:
++        c.ok(len(re.findall(r"->\s*CCPipe::startPipe\s*\(\s*\)", cc)) == 3,
++             "ровно три квалифицированных вызова CCPipe::startPipe()",
++             "фабрика pipe-а только инициализирует объект; event source-ы создаёт startPipe()")
++        c.ok("IO80211FaultReporter::allocWithParams(driverCoreFaultReporter)" in cc,
++             "fault reporter оборачивается в IO80211FaultReporter",
++             "getFaultReporterFromDriver() обязан вернуть CommonFaultReporter, а не сырой CCFaultReporter")
++        c.ok("OSDynamicCast(CommonFaultReporter" in cc,
++             "обёртка проверяется как CommonFaultReporter", "иначе Family получит объект чужого типа")
++        c.ok("CCFaultReporter::withStreamWorkloop(dataStream, _fWorkloop)" in cc,
++             "core fault reporter создаётся на workloop wrapper-а", "порядок шагов как в рабочей сборке")
++    c.ok(re.search(r"void\s+\*\s*AirportMtkWlan::getFaultReporterFromDriver\s*\(\s*\)\s*\{\s*return\s+driverFaultReporter\s*;", ctl) is not None,
++         "getFaultReporterFromDriver() возвращает driverFaultReporter (обёртку)", "см. выше")
++    c.ok(re.search(r"IOWorkLoop\s*\*\s*AirportMtkWlan::getWorkLoop\s*\(\s*\)\s*const\s*\{\s*return\s+_fWorkloop\s*;", ctl) is not None,
++         "getWorkLoop() переопределён и возвращает очередь wrapper-а",
++         "иначе Family использует свой workloop, а command gate висит на очереди wrapper-а")
++    c.ok(re.search(r"virtual\s+IOWorkLoop\s*\*\s*getWorkLoop\s*\(\s*\)\s*const\s+override", hpp) is not None,
++         "getWorkLoop объявлен как override в AirportMtkWlan.hpp", "иначе определение не станет переопределением слота 209")
++    c.ok("driverCoreFaultReporter" in hpp and "IO80211FaultReporter *driverFaultReporter" in hpp,
++         "поля репортёра в AirportMtkWlan.hpp", "тип поля - обёртка, core хранится отдельно для release")
++
++    # ---- 3. интерфейс: двойная init ----------------------------------------------------------
++    iw = func_body(sw, r"bool\s+AirportMtkWlanSkywalkInterface::\s*initWithController\s*\(\s*IOService\s*\*\s*provider\s*\)")
++    c.ok(iw is not None, "initWithController найден", "см. ниже")
++    if iw is not None:
++        a = iw.find("IO80211InfraInterface::init()")
++        b = iw.find("IO80211SkywalkInterface::init(provider")
++        c.ok(a >= 0 and b > a,
++             "после IO80211InfraInterface::init() вызывается IO80211SkywalkInterface::init(provider, mac)",
++             "рабочая сборка делает обе инициализации; вторая задаёт провайдера и MAC интерфейса Family")
++        c.ok("getHardwareAddress(&address)" in iw, "MAC читается у контроллера и передаётся во вторую init",
++             "вторая init принимает ether_addr*")
++
++    # ---- 4. Ethernet-интерфейс ---------------------------------------------------------------
++    c.ok("setInterfaceSubType(3)" in eth, "setInterfaceSubType(3) в attachToDataLinkLayer",
++         "обязательно перед super::attachToDataLinkLayer на Sequoia")
++    i1 = eth.find("setInterfaceSubType(3)")
++    i2 = eth.find("super::attachToDataLinkLayer(options, parameter)")
++    c.ok(i1 >= 0 and i2 > i1, "setInterfaceSubType вызывается до super::attachToDataLinkLayer", "порядок как в рабочей сборке")
++    c.ok(re.search(r"queue->inGate\(\)", eth) is not None and "prepareBSDInterface(self->getIfnet(), 0)" in eth,
++         "prepareBSDInterface выполняется под проверкой inGate()", "вызов вне gate очереди IO80211 запрещён")
++    c.ok("_fCommandGate->runAction(prepareBSDGated" in eth, "prepareBSDInterface вызывается через command gate", "см. выше")
++
++    # ---- 5. заголовки ABI --------------------------------------------------------------------
++    def asserts(rel):
++        t = read(root, inc + rel)
++        return t, strip_comments(t)
++
++    ski_raw, ski = asserts("IOSkywalkInterface.h")
++    net_raw, net = asserts("IOSkywalkNetworkInterface.h")
++    eth_raw, ethh = asserts("IOSkywalkEthernetInterface.h")
++
++    m = re.search(r"sizeof\(IOSkywalkInterface\)\s*==\s*(0x[0-9a-fA-F]+)", ski)
++    base_ski = hexval(m.group(1)) if m else None
++    c.ok(base_ski == 0xB0, "IOSkywalkInterface == 0xb0", "основа расчёта смещений")
++
++    def layout(h, cls, base):
++        """Раскладка: _layout0[X], <ExpansionData*>, _layout1[Y]; возвращает (смещение указателя, итоговый размер)."""
++        m0 = re.search(r"_layout0\[(0x[0-9a-fA-F]+)\]", h)
++        m1 = re.search(r"_layout1\[(0x[0-9a-fA-F]+)\]", h)
++        if not m0 or base is None:
++            return None, None
++        off = base + hexval(m0.group(1))
++        end = off + 8
++        if m1:
++            end += hexval(m1.group(1))
++        return off, end
++
++    off_net, size_net = layout(net, "IOSkywalkNetworkInterface", base_ski)
++    c.ok(off_net == 0xB8 and size_net == 0xD0,
++         "раскладка IOSkywalkNetworkInterface: mExpansionData по 0xb8, размер 0xd0",
++         "значения из рабочей сборки; считаются из полей, а не из static_assert (который сам мог бы быть неверным)")
++    c.ok(re.search(r"ExpansionData\s*\*\s*mExpansionData\s*;", net) is not None, "поле mExpansionData объявлено", "без него нечего заполнять")
++    off_eth, size_eth = layout(ethh, "IOSkywalkEthernetInterface", size_net)
++    c.ok(off_eth == 0x108 and size_eth == 0x110,
++         "раскладка IOSkywalkEthernetInterface: mExpansionData2 по 0x108, размер 0x110",
++         "значения из рабочей сборки")
++    c.ok(re.search(r"ExpansionData\s*\*\s*mExpansionData2\s*;", ethh) is not None, "поле mExpansionData2 объявлено", "см. выше")
++    c.ok("__offsetof(IOSkywalkNetworkInterface, mExpansionData) == 0xb8" in net, "static_assert смещения mExpansionData", "ловит дрейф раскладки на компиляции")
++    c.ok("__offsetof(IOSkywalkEthernetInterface, mExpansionData2) == 0x108" in ethh, "static_assert смещения mExpansionData2", "см. выше")
++    c.ok(len(re.findall(r"sizeof\(IOSkywalk(Network|Ethernet)Interface::RegistrationInfo\)\s*==\s*0x130", net + ethh)) == 2,
++         "static_assert размера RegistrationInfo == 0x130 (оба класса)", "memcpy копирует ровно эту структуру")
++    c.ok("fRegistrationInfo" in net and "fRegistrationInfo" in ethh, "поле fRegistrationInfo в обеих ExpansionData", "см. выше")
++
++    # ---- 6. объявления для fault reporter ----------------------------------------------------
++    ccs = strip_comments(read(root, inc + "CCStream.h"))
++    c.ok(re.search(r"class\s+CommonFaultReporter\b", ccs) is not None
++         and re.search(r"class\s+IO80211FaultReporter\b", ccs) is not None
++         and "allocWithParams(CCFaultReporter *)" in ccs,
++         "объявлены CommonFaultReporter / IO80211FaultReporter::allocWithParams", "иначе initCCLogs не соберётся")
++    return c
++
++
++def main(argv):
++    try:
++        sys.stdout.reconfigure(encoding="utf-8")
++    except Exception:
++        pass
++    root = argv[1] if len(argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++    c = check(root)
++    for e in c.errors:
++        print(e)
++    print("правил выполнено: %d, нарушено: %d" % (c.passed, len(c.errors)))
++    return 1 if c.errors else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv))
+diff --git a/experimental/check_airport_start_selftest.py b/experimental/check_airport_start_selftest.py
+new file mode 100644
+index 0000000..e051811
+--- /dev/null
++++ b/experimental/check_airport_start_selftest.py
+@@ -0,0 +1,119 @@
++#!/usr/bin/env python3
++"""Самопроверка check_airport_start.py: каждое правило обязано упасть на намеренно сломанной копии.
++
++    python3 -I experimental/check_airport_start_selftest.py [корень_репозитория]
++
++Проверка, которая ничего не находит, выглядит так же, как проверка, которая работает. Поэтому для каждого правила
++здесь есть мутация исходников, при которой чекер ОБЯЗАН вернуть ненулевой код и назвать нужное правило.
++"""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++FILES = [
++    "experimental/AirportMtkWlan/AirportMtkWlan.cpp",
++    "experimental/AirportMtkWlan/AirportMtkWlan.hpp",
++    "experimental/AirportMtkWlan/AirportMtkWlanSkywalkInterface.cpp",
++    "experimental/AirportMtkWlan/AirportMtkWlanEthernetInterface.cpp",
++    "experimental/include/Sequoia/IOSkywalkInterface.h",
++    "experimental/include/Sequoia/IOSkywalkNetworkInterface.h",
++    "experimental/include/Sequoia/IOSkywalkEthernetInterface.h",
++    "experimental/include/Sequoia/CCStream.h",
++]
++CTL, HPP, SW, ETH = FILES[0], FILES[1], FILES[2], FILES[3]
++NETH, ETHH, CCH = FILES[5], FILES[6], FILES[7]
++
++# (имя, файл, что заменить, на что, подстрока, которая должна появиться в выводе чекера)
++MUTATIONS = [
++    ("attachInterface(..., true)", CTL,
++     "(IONetworkInterface **)&bsdInterface, false)", "(IONetworkInterface **)&bsdInterface, true)", "doRegister=false"),
++    ("нет startPipe у log-pipe", CTL,
++     "driverLogPipeStarted = driverLogPipe->CCPipe::startPipe();", "driverLogPipeStarted = true;", "startPipe"),
++    ("нет заполнения ExpansionData (сеть)", CTL,
++     "expNet->fRegistrationInfo = (", "expNet->fRegistrationInfoX = (", "expNet->fRegistrationInfo ="),
++    ("нет обёртки IO80211FaultReporter", CTL,
++     "IO80211FaultReporter::allocWithParams(driverCoreFaultReporter)", "(IO80211FaultReporter *)driverCoreFaultReporter",
++     "IO80211FaultReporter"),
++    ("нет проверки CommonFaultReporter", CTL,
++     "OSDynamicCast(CommonFaultReporter, driverFaultReporter)", "driverFaultReporter", "CommonFaultReporter"),
++    ("start интерфейса раньше ExpansionData", CTL,
++     "memset(&registInfo, 0, sizeof(registInfo));", "fNetIf->start(this); memset(&registInfo, 0, sizeof(registInfo));",
++     "нигде не вызывается раньше"),
++    ("нет второй init интерфейса", SW,
++     "if (!IO80211SkywalkInterface::init(provider,", "if (!IO80211SkywalkInterface::initX(provider,", "IO80211SkywalkInterface::init"),
++    ("нет getWorkLoop override", HPP,
++     "virtual IOWorkLoop *getWorkLoop() const override;", "virtual IOWorkLoop *getWorkLoopX() const;", "getWorkLoop"),
++    ("нет setInterfaceSubType(3)", ETH,
++     "if (!setInterfaceSubType(3))", "if (!setInterfaceSubType(2))", "setInterfaceSubType"),
++    ("prepareBSDInterface не под gate", ETH,
++     "!queue->inGate() ||", "false ||", "inGate"),
++    ("неверное смещение mExpansionData", NETH,
++     "uint8_t _layout0[0x8];", "uint8_t _layout0[0x10];", "mExpansionData по 0xb8"),
++    ("неверное смещение mExpansionData2", ETHH,
++     "uint8_t _layout0[0x38];", "uint8_t _layout0[0x30];", "mExpansionData2 по 0x108"),
++    ("нет объявления IO80211FaultReporter", CCH,
++     "class IO80211FaultReporter", "class IO80211FaultReporterX", "IO80211FaultReporter"),
++]
++
++
++def run_checker(root):
++    r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "check_airport_start.py"), root],
++                       capture_output=True, text=True, encoding="utf-8", errors="replace")
++    return r.returncode, r.stdout + r.stderr
++
++
++def main(argv):
++    src_root = argv[1] if len(argv) > 1 else os.path.dirname(HERE)
++    fails = 0
++    tmp_root = tempfile.mkdtemp(prefix="airport_selftest_")
++    try:
++        def fresh():
++            d = tempfile.mkdtemp(dir=tmp_root)
++            for rel in FILES:
++                dst = os.path.join(d, rel)
++                os.makedirs(os.path.dirname(dst), exist_ok=True)
++                shutil.copyfile(os.path.join(src_root, rel), dst)
++            return d
++
++        d = fresh()
++        code, out = run_checker(d)
++        if code != 0:
++            print("ПРОВАЛ: на неизменённых исходниках чекер падает:\n" + out)
++            return 1
++        print("ok    исходники без изменений проходят")
++
++        for name, rel, old, new, expect in MUTATIONS:
++            d = fresh()
++            p = os.path.join(d, rel)
++            with open(p, encoding="utf-8") as f:
++                text = f.read()
++            if old not in text:
++                print("ПРОВАЛ %-42s в %s нет фрагмента для мутации: %r" % (name, rel, old))
++                fails += 1
++                continue
++            with open(p, "w", encoding="utf-8") as f:
++                f.write(text.replace(old, new, 1))
++            code, out = run_checker(d)
++            if code == 0:
++                print("ПРОВАЛ %-42s чекер НЕ заметил поломку" % name)
++                fails += 1
++            elif expect not in out:
++                print("ПРОВАЛ %-42s чекер упал, но не на том правиле (ждали %r)" % (name, expect))
++                fails += 1
++            else:
++                print("ok    %-42s пойман" % name)
++    finally:
++        shutil.rmtree(tmp_root, ignore_errors=True)
++    print("мутаций: %d, непойманных: %d" % (len(MUTATIONS), fails))
++    return 1 if fails else 0
++
++
++if __name__ == "__main__":
++    try:
++        sys.stdout.reconfigure(encoding="utf-8")
++    except Exception:
++        pass
++    sys.exit(main(sys.argv))
+diff --git a/experimental/include/Sequoia/CCStream.h b/experimental/include/Sequoia/CCStream.h
+index 3cde974..1b03030 100644
+--- a/experimental/include/Sequoia/CCStream.h
++++ b/experimental/include/Sequoia/CCStream.h
+@@ -53,4 +53,19 @@ public:
+     static CCFaultReporter *withStreamWorkloop(CCDataStream *, IOWorkLoop *);
+ };
+ 
++/* Sequoia 15.x: Family через getFaultReporterFromDriver() ждёт НЕ CCFaultReporter, а обёртку IO80211FaultReporter
++   (CommonFaultReporter). Рабочая сборка laobamac/itlwm (include/Airport/macOS15/FaultReporter.h):
++       core = CCFaultReporter::withStreamWorkloop(dataStream, workloop);
++       rep  = IO80211FaultReporter::allocWithParams(core);   // проверить OSDynamicCast(CommonFaultReporter, rep)
++   Классы живут в ядре (IO80211Family); здесь только объявления. */
++class CommonFaultReporter : public OSObject {
++    OSDeclareAbstractStructors(CommonFaultReporter)
++};
++
++class IO80211FaultReporter : public CommonFaultReporter {
++    OSDeclareDefaultStructors(IO80211FaultReporter)
++public:
++    static IO80211FaultReporter *allocWithParams(CCFaultReporter *);
++};
++
+ #endif /* CCStream_h */
+\ No newline at end of file
+diff --git a/experimental/include/Sequoia/IOSkywalkEthernetInterface.h b/experimental/include/Sequoia/IOSkywalkEthernetInterface.h
+index 85b49df..1b4cba6 100644
+--- a/experimental/include/Sequoia/IOSkywalkEthernetInterface.h
++++ b/experimental/include/Sequoia/IOSkywalkEthernetInterface.h
+@@ -15,8 +15,16 @@ public:
+ public:
+     bool initRegistrationInfo(IOSkywalkEthernetInterface::RegistrationInfo*, unsigned int, unsigned long);
+     bool registerEthernetInterface(IOSkywalkEthernetInterface::RegistrationInfo const*, IOSkywalkPacketQueue**, unsigned int, IOSkywalkPacketBufferPool*, IOSkywalkPacketBufferPool*, unsigned int);
+-protected:
+-    uint8_t _abi_pad_IOSkywalkEthernetInterface[0x110 - sizeof(IOSkywalkNetworkInterface)];
++    /* Ethernet-часть данных регистрации (см. IOSkywalkNetworkInterface.h). Смещение 0x108 - из
++       laobamac/itlwm include/Airport/macOS15/IOSkywalkEthernetInterface.h (static_assert там же). */
++    struct ExpansionData {
++        RegistrationInfo *fRegistrationInfo;
++        void *fBSDInterface;
++    };
++    uint8_t _layout0[0x38];             /* 0xd0 .. 0x108 */
++    ExpansionData *mExpansionData2;     /* 0x108 */
+ };
++static_assert(sizeof(IOSkywalkEthernetInterface::RegistrationInfo) == 0x130, "RegistrationInfo size");
+ static_assert(sizeof(IOSkywalkEthernetInterface) == 0x110, "IOSkywalkEthernetInterface size");
++static_assert(__offsetof(IOSkywalkEthernetInterface, mExpansionData2) == 0x108, "IOSkywalkEthernetInterface::mExpansionData2 offset");
+ #endif
+diff --git a/experimental/include/Sequoia/IOSkywalkNetworkInterface.h b/experimental/include/Sequoia/IOSkywalkNetworkInterface.h
+index 2f90e9a..80ab4a1 100644
+--- a/experimental/include/Sequoia/IOSkywalkNetworkInterface.h
++++ b/experimental/include/Sequoia/IOSkywalkNetworkInterface.h
+@@ -21,8 +21,19 @@ public:
+     // не виртуальные, экспортируются ядром
+     void reportLinkStatus(unsigned int, unsigned int);
+     void reportDetailedLinkStatus_nv();   // заглушка имени, реально виртуальный слот выше
+-protected:
+-    uint8_t _abi_pad_IOSkywalkNetworkInterface[0xd0 - sizeof(IOSkywalkInterface)];
++    /* Данные регистрации, которые читает start() семейства. Рабочая Sequoia-сборка (laobamac/itlwm,
++       include/Airport/macOS15/IOSkywalkNetworkInterface.h, 15.8 / 24H23) заполняет fRegistrationInfo вручную
++       перед start(); без этого start() разыменует NULL. Смещение 0xb8 и размер 0x130 взяты оттуда.
++       fBSDInterface - ifnet_t, объявлен как void* (тот же размер), чтобы не тянуть заголовки kpi. */
++    struct ExpansionData {
++        RegistrationInfo *fRegistrationInfo;
++        void *fBSDInterface;
++    };
++    uint8_t _layout0[0x8];              /* 0xb0 .. 0xb8 */
++    ExpansionData *mExpansionData;      /* 0xb8 */
++    uint8_t _layout1[0x10];             /* 0xc0 .. 0xd0 */
+ };
++static_assert(sizeof(IOSkywalkNetworkInterface::RegistrationInfo) == 0x130, "RegistrationInfo size");
+ static_assert(sizeof(IOSkywalkNetworkInterface) == 0xd0, "IOSkywalkNetworkInterface size");
++static_assert(__offsetof(IOSkywalkNetworkInterface, mExpansionData) == 0xb8, "IOSkywalkNetworkInterface::mExpansionData offset");
+ #endif

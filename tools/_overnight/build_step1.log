@@ -1,0 +1,25 @@
+
+  Launcher.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Release\Cossacks3Launcher.exe
+  Loader.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Release\Cossacks3Loader.dll
+  libcef_dll_wrapper.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Win32\Release\libcef_dll_wrapper.lib
+  CefSub.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Release\Cossacks3Cef.exe
+  Checksum.cpp
+  CrashHandler.cpp
+  DevConsole.cpp
+  Events.cpp
+  Game.cpp
+  HubApi.cpp
+  Loader.cpp
+  LuaHost.cpp
+  Net.cpp
+  ScriptRunner.cpp
+  Ui.cpp
+  WebUi.cpp
+  Cheats.cpp
+  ScriptLog.cpp
+  Создание кода
+  1298 of 23795 functions ( 5.5%) were compiled, the rest were copied from previous compilation.
+    408 functions were new in current compilation
+    2210 functions had inline decision re-evaluated but remain unchanged
+  Создание кода завершено
+  Modloader For Cossacks 3.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Release\Modloader For Cossacks 3.dll

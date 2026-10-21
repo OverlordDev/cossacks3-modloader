@@ -173,8 +173,10 @@ def glb_matrix(m):
     return np.asarray(m, "<f4").T.reshape(-1)  # numpy строчная -> glTF по столбцам
 
 
-def make_puppet(path, blender_like=False):
-    """blender_like: как в экспорте Blender — узел Armature и узел меша с ненулевыми переносом и поворотом, а
+def make_puppet(path, blender_like=False, anims=None, no_mesh=False, shift=False, rename=None):
+    """anims — какие анимации записать (None — все); no_mesh — без мешей (файл «только анимации»); shift — лишний узел в начале
+    (номера узлов съезжают: анимацию переносят по ИМЕНАМ, не по номерам); rename — {старое имя: новое} для анимаций.
+    blender_like: как в экспорте Blender — узел Armature и узел меша с ненулевыми переносом и поворотом, а
     обратные матрицы привязки учитывают матрицу меша: IBM = (мировая поза сустава в покое)^-1 * (матрица меша)."""
     b = Builder()
     tex = b.png(checker_png())
@@ -236,6 +238,8 @@ def make_puppet(path, blender_like=False):
     # узлы: сначала суставы (номера 0..6), потом остальное
     arm_t, arm_q = (1.5, 0.2, -2.0), quat((0, 1, 0), 30)  # положение и поворот объектов Armature и Body (blender_like)
     ids = []
+    if shift:
+        b.node("Dummy")
     for name, parent, t in joints:
         ids.append(b.node(name, t=t))
     for i, (name, parent, t) in enumerate(joints):
@@ -243,8 +247,9 @@ def make_puppet(path, blender_like=False):
             b.nodes[ids[parent]].setdefault("children", []).append(ids[i])
     # меч: ребёнок кости armR. Геометрия меча нарисована в мировых координатах, поэтому узлу даём обратный перенос
     # мировой позиции кости: в покое меч оказывается там, где нарисован, а при движении руки едет вместе с ней.
-    sword = b.node("Sword", t=tuple(-w for w in world[4]), mesh=1)
-    b.nodes[ids[4]].setdefault("children", []).append(sword)
+    if not no_mesh:
+        sword = b.node("Sword", t=tuple(-w for w in world[4]), mesh=1)
+        b.nodes[ids[4]].setdefault("children", []).append(sword)
     if blender_like:
         M = trs4(arm_t, arm_q)
         ibms = [glb_matrix(np.linalg.inv(M @ trs4(w, (0, 0, 0, 1))) @ M) for w in world]
@@ -253,18 +258,22 @@ def make_puppet(path, blender_like=False):
     b.skins.append({"name": "Armature", "joints": ids, "skeleton": ids[0],
                     "inverseBindMatrices": b.accessor(np.array(ibms, "<f4"), "MAT4", 5126)})
     if blender_like:
-        body = b.node("Body", t=arm_t, r=arm_q, mesh=0, skin=0)
+        body = b.node("Body", t=arm_t, r=arm_q, mesh=0, skin=0) if not no_mesh else None
         arm = b.node("Armature", t=arm_t, r=arm_q, children=[ids[0]])
     else:
-        body = b.node("Body", mesh=0, skin=0)
+        body = b.node("Body", mesh=0, skin=0) if not no_mesh else None
         arm = b.node("Armature", children=[ids[0]])
-    b.scene_roots = [arm, body]
+    b.scene_roots = [arm] if body is None else [arm, body]
 
     J = ids
+
+    def add(name, channels):
+        if anims is None or name in anims:
+            b.animation((rename or {}).get(name, name), channels)
     fps_keys = lambda dur, n: [dur * k / (n - 1) for k in range(n)]
     # walk 0.8 c: ноги и руки качаются, таз подпрыгивает
     t = [0, 0.2, 0.4, 0.6, 0.8]
-    b.animation("walk", [
+    add("walk", [
         (J[5], "rotation", "LINEAR", t, [quat((1, 0, 0), a) for a in (0, 30, 0, -30, 0)]),
         (J[6], "rotation", "LINEAR", t, [quat((1, 0, 0), a) for a in (0, -30, 0, 30, 0)]),
         (J[3], "rotation", "LINEAR", t, [quat((1, 0, 0), a) for a in (0, -25, 0, 25, 0)]),
@@ -277,19 +286,19 @@ def make_puppet(path, blender_like=False):
     cubic = []
     for q in qs:  # (вход-касательная, значение, выход-касательная)
         cubic += [(0, 0, 0, 0), q, (0, 0, 0, 0)]
-    b.animation("Armature|Idle", [
+    add("Armature|Idle", [
         (J[1], "rotation", "CUBICSPLINE", ti, cubic),
         (J[2], "rotation", "STEP", ti, [quat((0, 1, 0), a) for a in (0, 12, 0)]),
     ])
     # death 1 c: падает назад
     td = [0, 0.5, 1.0]
-    b.animation("death", [
+    add("death", [
         (J[0], "rotation", "LINEAR", td, [quat((1, 0, 0), a) for a in (0, -50, -90)]),
         (J[0], "translation", "LINEAR", td, [(0, 0.9, 0), (0, 0.6, -0.3), (0, 0.25, -0.6)]),
     ])
     # attack 0.9 c: взмах правой рукой (с мечом)
     ta = [0, 0.3, 0.6, 0.9]
-    b.animation("attack", [
+    add("attack", [
         (J[4], "rotation", "LINEAR", ta, [quat((1, 0, 0), a) for a in (0, -100, -40, 0)]),
         (J[1], "rotation", "LINEAR", ta, [quat((0, 1, 0), a) for a in (0, -20, 10, 0)]),
     ])
@@ -367,6 +376,107 @@ def make_parts(path, count):
     b.write(path)
 
 
+# ---------- bigtex: одна картинка больше предела (раньше предел при одной картинке не действовал) ----------
+
+def make_bigtex(path, side=4224):
+    """Коробка с ОДНОЙ текстурой side x side (> 4096): конвертер обязан ужать её до предела, а не отдать как есть."""
+    b = Builder()
+    img = np.zeros((side, side, 4), np.uint8)
+    img[..., 0] = 200
+    img[..., 1] = 120
+    img[..., 3] = 255
+    tex = b.png(img)
+    b.materials = [{"name": "big", "pbrMetallicRoughness": {"baseColorTexture": {"index": tex}}}]
+    pos, uv, idx = box((0, 0, 0), (1, 1, 1))
+    b.meshes.append({"name": "Box", "primitives": [{
+        "attributes": {"POSITION": b.accessor(pos, "VEC3", 5126, minmax=True), "TEXCOORD_0": b.accessor(uv, "VEC2", 5126)},
+        "indices": b.accessor(idx.astype("<u4"), "SCALAR", 5125), "material": 0}]})
+    b.scene_roots = [b.node("Box", mesh=0)]
+    b.write(path)
+
+
+# ---------- walker: так Blender пишет цикл ходьбы ----------
+
+def make_walker(path):
+    """Тело и качающаяся «рука» (жёсткие узлы). Ключи как у настоящей ходьбы из Blender (24 к/с, scene start 0):
+      walk   — кадры 1..32: ключи в t = 1/24 .. 32/24, БЕЗ замыкающего ключа (кадр 33 — снова кадр 1) + канал-константа
+               с ключами в 0 и в конце (Blender пишет такие у неподвижных костей). Конвертер обязан начать клип с ПЕРВОГО
+               настоящего ключа (не с 0: иначе 1-2 одинаковых кадра в начале) и замкнуть цикл по периоду: 40 кадров при 30 к/с;
+      idle   — 24 ключа (1.0 с), тоже без замыкающего: 30 кадров;
+      attack — 10 ключей, одноразовый (не цикл): 13 кадров, держит последнюю позу."""
+    b = Builder()
+    b.materials = [{"name": "m", "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.5, 0.2, 1.0]}}]
+
+    def mesh(name, center, size):
+        pos, uv, idx = box(center, size)
+        b.meshes.append({"name": name, "primitives": [{
+            "attributes": {"POSITION": b.accessor(pos, "VEC3", 5126, minmax=True), "TEXCOORD_0": b.accessor(uv, "VEC2", 5126)},
+            "indices": b.accessor(idx.astype("<u4"), "SCALAR", 5125), "material": 0}]})
+        return len(b.meshes) - 1
+
+    arm = b.node("arm", t=(0.5, 1.5, 0), mesh=mesh("Arm", (0, -0.5, 0), (0.3, 1.0, 0.3)))
+    body = b.node("body", mesh=mesh("Body", (0, 1.0, 0), (0.8, 1.2, 0.4)), children=[arm])
+    b.scene_roots = [body]
+    fps = 24.0
+    end = 32 / fps
+    walk_t = [i / fps for i in range(1, 33)]
+    swing = [quat((1, 0, 0), 40 * math.sin(2 * math.pi * (i - 1) / 32)) for i in range(1, 33)]
+    b.animation("walk", [(arm, "rotation", "LINEAR", walk_t, swing),
+                         (body, "translation", "LINEAR", [0.0, end], [(0, 0, 0), (0, 0, 0)])])
+    idle_t = [i / fps for i in range(1, 25)]
+    bob = [(0, 0.05 * math.sin(2 * math.pi * (i - 1) / 24), 0) for i in range(1, 25)]
+    b.animation("idle", [(body, "translation", "LINEAR", idle_t, bob)])
+    att_t = [i / fps for i in range(1, 11)]
+    att = [quat((1, 0, 0), -80 * (i - 1) / 9) for i in range(1, 11)]
+    b.animation("attack", [(arm, "rotation", "LINEAR", att_t, att)])
+    b.write(path)
+
+
+# ---------- walker_closed: ходьба с замыкающим ключом и (по желанию) запечённым движением вперёд ----------
+
+def make_walker_closed(path, drift):
+    """Как Mixamo/Blender пишут ходьбу с «root motion»: ключи 0..32 при 24 к/с, последний ключ = первому по повороту, а тело
+    за цикл уходит вперёд на drift метров (сдвиг узла body растёт по прямой: drift * i / 32; вперёд у игры — −Y, у glTF это +Z).
+    drift = 0 — тот же клип «на месте»: после удаления сноса оба файла обязаны дать одни и те же кадры."""
+    b = Builder()
+    b.materials = [{"name": "m", "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.5, 0.2, 1.0]}}]
+
+    def mesh(name, center, size):
+        pos, uv, idx = box(center, size)
+        b.meshes.append({"name": name, "primitives": [{
+            "attributes": {"POSITION": b.accessor(pos, "VEC3", 5126, minmax=True), "TEXCOORD_0": b.accessor(uv, "VEC2", 5126)},
+            "indices": b.accessor(idx.astype("<u4"), "SCALAR", 5125), "material": 0}]})
+        return len(b.meshes) - 1
+
+    arm = b.node("arm", t=(0.5, 1.5, 0), mesh=mesh("Arm", (0, -0.5, 0), (0.3, 1.0, 0.3)))
+    body = b.node("body", mesh=mesh("Body", (0, 1.0, 0), (0.8, 1.2, 0.4)), children=[arm])
+    b.scene_roots = [body]
+    keys = list(range(0, 33))
+    t = [i / 24.0 for i in keys]
+    b.animation("walk", [
+        (arm, "rotation", "LINEAR", t, [quat((1, 0, 0), 40 * math.sin(2 * math.pi * i / 32)) for i in keys]),
+        (body, "translation", "LINEAR", t, [(0, 0.03 * math.sin(4 * math.pi * i / 32), drift * i / 32) for i in keys]),  # подпрыгивание + снос
+    ])
+    b.write(path)
+
+
+# ---------- scale_probe: канал Scale в анимации ----------
+
+def make_scale_probe(path, factor):
+    """Коробка с анимацией масштаба 1 -> factor. Blender с «Always Sample Animations» пишет канал Scale у каждого объекта,
+    даже когда он всегда 1,1,1 (factor = 1.0): доктор моделей не должен на это ругаться, а на настоящий сквош (1.5) — должен."""
+    b = Builder()
+    b.materials = [{"name": "m", "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.5, 0.2, 1.0]}}]
+    pos, uv, idx = box((0, 0, 0), (1, 1, 1))
+    b.meshes.append({"name": "Box", "primitives": [{
+        "attributes": {"POSITION": b.accessor(pos, "VEC3", 5126, minmax=True), "TEXCOORD_0": b.accessor(uv, "VEC2", 5126)},
+        "indices": b.accessor(idx.astype("<u4"), "SCALAR", 5125), "material": 0}]})
+    n = b.node("Box", mesh=0)
+    b.scene_roots = [n]
+    b.animation("pulse", [(n, "scale", "LINEAR", [0.0, 1.0], [(1, 1, 1), (factor, factor, factor)])])
+    b.write(path)
+
+
 # ---------- mill ----------
 
 def make_mill(path):
@@ -403,4 +513,13 @@ if __name__ == "__main__":
     make_chain(os.path.join(out, "chain60.glb"), 60)
     make_chain(os.path.join(out, "chain60_ref.glb"), 60, joints=42)
     make_parts(os.path.join(out, "parts43.glb"), 43)
+    make_bigtex(os.path.join(out, "bigtex.glb"))
+    make_walker(os.path.join(out, "walker.glb"))
+    make_walker_closed(os.path.join(out, "walker_flat.glb"), 0.0)
+    make_walker_closed(os.path.join(out, "walker_drift.glb"), 2.0)
+    make_puppet(os.path.join(out, "puppet_rig.glb"), anims=[])  # персонаж без анимаций
+    make_puppet(os.path.join(out, "puppet_walkfile.glb"), anims=["walk"], no_mesh=True, shift=True)  # только ходьба, узлы съехали
+    make_puppet(os.path.join(out, "puppet_named.glb"), rename={"walk": "Running", "Armature|Idle": "Standing_Idle", "death": "Dying", "attack": "Slash 01"})
+    make_scale_probe(os.path.join(out, "scale_flat.glb"), 1.0)
+    make_scale_probe(os.path.join(out, "scale_squash.glb"), 1.5)
     print("written to", out)

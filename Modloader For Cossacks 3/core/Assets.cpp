@@ -161,11 +161,29 @@ namespace
         return 0;
     }
 
+    // modorder.txt ("id=priority"): порядок, выбранный игроком в ModHub; перекрывает priority из manifest.lua.
+    std::map<std::string, int> LoadOrderOverrides(const fs::path& modloaderDir)
+    {
+        std::map<std::string, int> ov;
+        std::ifstream in(modloaderDir / L"modorder.txt");
+        std::string line;
+        while (std::getline(in, line))
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            size_t eq = line.find('=');
+            if (!line.empty() && line[0] != '#' && eq != std::string::npos && eq > 0)
+                ov[line.substr(0, eq)] = atoi(line.c_str() + eq + 1);
+        }
+        return ov;
+    }
+
     void Scan()
     {
         std::string gameDir = GameDir();
         fs::path modloaderDir = fs::path(gameDir) / L"modloader";
         auto state = LoadModState(modloaderDir);
+        auto orderOverrides = LoadOrderOverrides(modloaderDir);
 
         std::error_code ec;
         // Порядок как у Lua-модов: priority из manifest.lua (меньше — раньше), потом имя папки.
@@ -173,7 +191,13 @@ namespace
         std::vector<std::pair<int, fs::directory_entry>> mods;
         for (const auto& entry : fs::directory_iterator(modloaderDir / L"mods", ec))
             if (entry.is_directory())
-                mods.push_back({ ManifestPriority(entry.path()), entry });
+            {
+                int priority = ManifestPriority(entry.path());
+                auto ov = orderOverrides.find(ManifestId(entry.path()));
+                if (ov != orderOverrides.end())
+                    priority = ov->second;
+                mods.push_back({ priority, entry });
+            }
         std::sort(mods.begin(), mods.end(), [](const auto& a, const auto& b) {
             return a.first != b.first ? a.first < b.first : a.second.path().filename() < b.second.path().filename();
         });
@@ -299,6 +323,7 @@ namespace
             return {};
         }
         int blocks = 0;
+        const int failedBefore = ScriptPatch::FailedBlocks(), builtinFailedBefore = ScriptPatch::FailedBlocks(true);
         std::string builtin = ScriptPatch::Builtin(key);
         if (!builtin.empty())
             ScriptPatch::Apply(text, builtin, "modloader/" + key);
@@ -311,6 +336,8 @@ namespace
             blocks += n;
             LOG_INFO("[patch] %s: %d block(s) from %s", key.c_str(), n, p.mod.c_str());
         }
+        ScriptPatch::OnFileBuilt(key, !builtin.empty(), ScriptPatch::FailedBlocks() - failedBefore,
+                                 ScriptPatch::FailedBlocks(true) - builtinFailedBefore);
 
         fs::path out = fs::path(g_gameDir) / L"modloader" / L"cache" / key;
         std::error_code ec;

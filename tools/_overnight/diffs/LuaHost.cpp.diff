@@ -1,0 +1,273 @@
+--- step1/core/LuaHost.cpp	2026-10-08 21:29:03.240649800 +0300
++++ "../../Modloader For Cossacks 3/core/LuaHost.cpp"	2026-10-08 21:55:36.827014400 +0300
+@@ -11,6 +11,7 @@
+ #include "Events.h"
+ #include "Game.h"
+ #include "GfxApi.h"
++#include "JsonLua.h"
+ #include "NativeCall.h"
+ #include "Net.h"
+ #include "PostFx.h"
+@@ -18,6 +19,7 @@
+ #include "LightProbe.h"
+ #include "Lights.h"
+ #include "Gizmo.h"
++#include "ScriptPatch.h"
+ #include "ScriptRunner.h"
+ #include "SteamPresence.h"
+ #include "Text.h"
+@@ -491,12 +493,20 @@
+         return 0;
+     }
+ 
++    // Почему последний ScriptCall не удался (для сообщения в Lua): состояние, строка кода, слова движка.
++    std::string ScriptFailure()
++    {
++        const std::string& why = ScriptRunner::LastError();
++        return why.empty() ? "see the [engine]/Pascal messages above" : Text::AnsiToUtf8(why);
++    }
++
+     // Синхронный вызов скрипта; результат ML_RET(...) — строкой (или nil).
+-    bool ScriptCall(const std::string& code, const std::string& arg, std::string* result)
++    bool ScriptCall(const std::string& code, const std::string& arg, std::string* result,
++                    ScriptRunner::SmKind kind = ScriptRunner::SmKind::Gui)
+     {
+         bool created = false;
+         auto started = std::chrono::steady_clock::now();
+-        bool ok = ScriptRunner::Call(Text::Utf8ToAnsi(code), Text::Utf8ToAnsi(arg), result, &created);
++        bool ok = ScriptRunner::CallIn(kind, Text::Utf8ToAnsi(code), Text::Utf8ToAnsi(arg), result, &created);
+         auto spent = std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now() - started).count();
+ 
+@@ -518,7 +528,33 @@
+         std::string arg = luaL_optstring(L, 2, "");
+         std::string result;
+         if (!ScriptCall(code, arg, &result))
+-            return luaL_error(L, "game script failed (see [engine] messages above)");
++            return luaL_error(L, "game script failed: %s", ScriptFailure().c_str());
++        lua_pushstring(L, result.c_str());
++        return 1;
++    }
++
++    // game.execIn(where, code [, arg]) -> строка из ML_RET или nil. where: "gui" (как game.exec) | "map" — игровая
++    // state machine партии. План Б для приказов (CPP_FIX_REPORT.md §3): ЗАЧЕМ — у GUI-машины другой набор подключённых
++    // библиотек, и тяжёлая функция игры может не скомпилироваться там, а в машине карты скомпилируется.
++    // Адрес StateMachineGetMapSMHandle взят из NativesTable.inc; в игре НЕ проверено. Нет партии — ошибка.
++    // Состояния кэшируются по тексту отдельно для каждой SM, как у game.exec. Только server.
++    int l_gameExecIn(lua_State* L)
++    {
++        std::string where = luaL_checkstring(L, 1);
++        std::string code = luaL_checkstring(L, 2);
++        std::string arg = luaL_optstring(L, 3, "");
++        ScriptRunner::SmKind kind;
++        if (where == "gui")
++            kind = ScriptRunner::SmKind::Gui;
++        else if (where == "map")
++            kind = ScriptRunner::SmKind::Map;
++        else
++            return luaL_error(L, "game.execIn: unknown state machine '%s' (gui | map)", where.c_str());
++        if (kind == ScriptRunner::SmKind::Map && !Game::InGame())
++            return luaL_error(L, "game.execIn('map'): no active game");
++        std::string result;
++        if (!ScriptCall(code, arg, &result, kind))
++            return luaL_error(L, "game script failed in %s: %s", where.c_str(), ScriptFailure().c_str());
+         lua_pushstring(L, result.c_str());
+         return 1;
+     }
+@@ -531,7 +567,7 @@
+         code.replace(code.find('#'), 1, expr);
+         std::string result;
+         if (!ScriptCall(code, "", &result))
+-            return luaL_error(L, "cannot evaluate '%s' (see [engine] messages above)", expr.c_str());
++            return luaL_error(L, "cannot evaluate '%s': %s", expr.c_str(), ScriptFailure().c_str());
+         lua_pushstring(L, result.c_str());
+         return 1;
+     }
+@@ -571,6 +607,61 @@
+         return 1;
+     }
+ 
++    // game.patchFailures() -> { {who, line, cmd, arg, why, builtin, generated, effect}, ... }
++    // Блоки патчей скриптов игры, которые не легли (якорь не найден: игра обновилась или мод ошибся).
++    // Пустая таблица — все легли. Встроенные (builtin = true) убивают события/сохранения модлоадера.
++    int l_gamePatchFailures(lua_State* L)
++    {
++        std::vector<ScriptPatch::Failure> list = ScriptPatch::Failures();
++        lua_createtable(L, static_cast<int>(list.size()), 0);
++        int index = 0;
++        for (const ScriptPatch::Failure& f : list)
++        {
++            lua_createtable(L, 0, 8);
++            auto str = [&](const char* key, const std::string& v) {
++                lua_pushstring(L, Text::AnsiToUtf8(v).c_str());
++                lua_setfield(L, -2, key);
++            };
++            str("who", f.who);
++            str("cmd", f.cmd);
++            str("arg", f.arg);
++            str("why", f.why);
++            str("effect", f.effect);
++            lua_pushinteger(L, f.line);
++            lua_setfield(L, -2, "line");
++            lua_pushboolean(L, f.builtin);
++            lua_setfield(L, -2, "builtin");
++            lua_pushboolean(L, f.generated);
++            lua_setfield(L, -2, "generated");
++            lua_rawseti(L, -2, ++index);
++        }
++        return 1;
++    }
++
++    // ui._rpcPush(kind, name, data [, id]) -> bool. Внутренний вызов api/83_uirpc.lua: сообщение Lua -> страница.
++    // kind "event" | "call". Данные становятся JSON (функции -> null), в страницу идёт готовый литерал.
++    int l_uiRpcPush(lua_State* L)
++    {
++        std::string kind = luaL_checkstring(L, 1);
++        std::string name = luaL_checkstring(L, 2);
++        if (kind != "event" && kind != "call")
++            return luaL_error(L, "ui.rpc: bad message kind '%s'", kind.c_str());
++        JsonLua::Json msg = JsonLua::Json::object();
++        msg["t"] = kind;
++        msg["n"] = name; // имя проверено api/83_uirpc.lua: только ASCII
++        if (!lua_isnoneornil(L, 3))
++            msg["d"] = JsonLua::FromLua(L, 3);
++        if (lua_isstring(L, 4))
++            msg["id"] = std::string(lua_tostring(L, 4));
++        // ensure_ascii: всё не-ASCII уходит escape-последовательностями, а строка JSON — корректным выражением JavaScript.
++        std::string text = msg.dump(-1, ' ', true, JsonLua::Json::error_handler_t::replace);
++        constexpr size_t kMaxRpc = 256 * 1024;
++        if (text.size() > kMaxRpc)
++            return luaL_error(L, "ui.rpc: message is too large (%d bytes, max 256 KB)", static_cast<int>(text.size()));
++        lua_pushboolean(L, WebUi::PushRpc(text));
++        return 1;
++    }
++
+     int l_gameIsAuthority(lua_State* L)
+     {
+         lua_pushboolean(L, Game::IsAuthority());
+@@ -2745,11 +2836,13 @@
+         SetPlain("evalBool", l_gameEvalBool);
+         SetPlain("mode", l_gameMode);
+         SetPlain("isAuthority", l_gameIsAuthority);
++        SetPlain("patchFailures", l_gamePatchFailures);
+         if (side == Server)
+         {
+             SetPlain("run", l_gameRun);
+             SetPlain("command", l_gameCommand);
+             SetPlain("exec", l_gameExec);
++            SetPlain("execIn", l_gameExecIn);
+         }
+         lua_pushstring(L, SideName(side));
+         lua_setfield(L, -2, "side");
+@@ -2927,6 +3020,7 @@
+             SetPlain("container", l_uiContainer);
+             SetPlain("exec", l_uiExec);
+             SetPlain("sendTag", l_uiSendTag);
++            SetPlain("_rpcPush", l_uiRpcPush);
+             lua_pop(L, 2);
+         }
+ 
+@@ -3733,6 +3827,103 @@
+     return json;
+ }
+ 
++std::string LuaHost::CallApiJson(const std::string& name, const std::string& argsJson, bool* ok)
++{
++    if (ok)
++        *ok = false;
++    if (!L)
++        return "lua is not started";
++
++    JsonLua::Json args;
++    try
++    {
++        args = JsonLua::Json::parse(argsJson.empty() ? "[]" : argsJson);
++    }
++    catch (const std::exception&)
++    {
++        return "arguments are not valid JSON";
++    }
++    constexpr size_t kMaxArgs = 32;
++    if (!args.is_array() || args.size() > kMaxArgs)
++        return "arguments must be a JSON array of at most 32 values";
++
++    int top = lua_gettop(L);
++    lua_rawgeti(L, LUA_REGISTRYINDEX, g_console.env[Server].envRef);
++    lua_getfield(L, -1, "api_call"); // api/90_call.lua
++    lua_remove(L, -2);
++    if (!lua_isfunction(L, -1))
++    {
++        lua_settop(L, top);
++        return "api_call is not available";
++    }
++    lua_pushlstring(L, name.data(), name.size());
++    for (const JsonLua::Json& a : args)
++        JsonLua::ToLua(L, a);
++    if (!Call(1 + static_cast<int>(args.size()), 1, "web"))
++    {
++        lua_settop(L, top);
++        return "error while running the api call, see the log";
++    }
++    std::string json;
++    ToJson(L, -1, json, 0);
++    lua_settop(L, top);
++    if (ok)
++        *ok = true;
++    return json;
++}
++
++std::string LuaHost::RpcDispatch(const std::string& kind, const std::string& name, const std::string& argJson, bool* ok)
++{
++    if (ok)
++        *ok = false;
++    if (!L)
++        return "lua is not started";
++    JsonLua::Json arg = JsonLua::Json::parse(argJson.empty() ? "null" : argJson, nullptr, false);
++    if (arg.is_discarded())
++        return "payload is not valid JSON";
++
++    // ui.rpc живёт в клиентской таблице ui: консольное окружение держит ту же таблицу (см. Start).
++    int top = lua_gettop(L);
++    lua_rawgeti(L, LUA_REGISTRYINDEX, g_console.env[Server].envRef);
++    lua_getfield(L, -1, "ui");
++    lua_remove(L, -2);
++    if (lua_istable(L, -1))
++    {
++        lua_getfield(L, -1, "rpc");
++        lua_remove(L, -2);
++    }
++    if (!lua_istable(L, -1))
++    {
++        lua_settop(L, top);
++        return "ui.rpc is not available";
++    }
++    lua_getfield(L, -1, "_dispatch");
++    lua_remove(L, -2);
++    if (!lua_isfunction(L, -1))
++    {
++        lua_settop(L, top);
++        return "ui.rpc._dispatch is not available";
++    }
++    lua_pushlstring(L, kind.data(), kind.size());
++    lua_pushlstring(L, name.data(), name.size());
++    JsonLua::ToLua(L, arg);
++    if (!Call(3, 2, "web"))
++    {
++        lua_settop(L, top);
++        return "error in ui.rpc, see the log";
++    }
++    bool success = lua_toboolean(L, -2) != 0;
++    std::string out;
++    if (success)
++        ToJson(L, -1, out, 0);
++    else
++        out = lua_tostring(L, -1) ? lua_tostring(L, -1) : "rpc failed";
++    lua_settop(L, top);
++    if (ok)
++        *ok = success;
++    return out;
++}
++
+ void LuaHost::RunConsole(const std::string& code)
+ {
+     ScriptRunner::RunOnGameThread([code] {

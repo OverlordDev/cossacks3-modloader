@@ -1,19 +1,32 @@
+# Сборка Visual Studio (шаблоны без слеша в начале — работают на любом уровне вложенности)
 .vs/
 x64/
+Win32/
 Release/
 Debug/
 *.user
-*/x64/
-*/Release/
-*/Debug/
-Win32/
-*/Win32/
 
-# личные файлы, не относятся к модлоадеру
+# Артефакты сборки MSVC: отладочные символы, инкрементальные и временные файлы, дампы
+*.pdb
+*.ilk
+*.idb
+*.exp
+*.obj
+*.pch
+*.ipch/
+*.tlog/
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.dmp
+
+# Личные файлы, не относятся к модлоадеру
 __pycache__/
+.pytest_cache/
 tools/blender_osm_addon.py
 tools/3ds/
 
+# Релизные архивы и зависимости JS (dist/ покрывает и tools/docs_site/app/dist)
 dist/
-tools/docs_site/app/node_modules/
-tools/docs_site/app/dist/
+node_modules/

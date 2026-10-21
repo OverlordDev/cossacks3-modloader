@@ -1,0 +1,12 @@
+
+  Loader.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Release\Cossacks3Loader.dll
+  Launcher.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Release\Cossacks3Launcher.exe
+  libcef_dll_wrapper.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Win32\Release\libcef_dll_wrapper.lib
+  CefSub.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Release\Cossacks3Cef.exe
+  WebUi.cpp
+  Создание кода
+  112 of 23937 functions ( 0.5%) were compiled, the rest were copied from previous compilation.
+    0 functions were new in current compilation
+    228 functions had inline decision re-evaluated but remain unchanged
+  Создание кода завершено
+  Modloader For Cossacks 3.vcxproj -> C:\Users\illa\Desktop\Cossacks 3 Modloader\Modloader For Cossacks 3\Release\Modloader For Cossacks 3.dll

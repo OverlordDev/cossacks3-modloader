@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Cine Studio — окно управления кинематографом. Страница прозрачная (режим HUD): мышь проходит в игру везде,
+  где ничего не нарисовано. Слой #overlay — полосы, затемнение и титры; панель #panel — управление.
+  У страницы с диска есть мост к Lua с правами консоли, поэтому любой текст (имена путей, титры) выводится
+  только через textContent — во всём коде нет innerHTML (проверяет tools/cine_test/web_test.js).
+-->
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src file:; style-src file: 'unsafe-inline'; font-src file: data:;
+               img-src file: data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'">
+<title>Cine Studio</title>
+<link rel="stylesheet" href="studio.css">
+</head>
+<body>
+<div id="overlay" aria-hidden="true">
+  <div id="bar-top" class="bar"></div>
+  <div id="bar-bottom" class="bar"></div>
+  <div id="fade"></div>
+  <div id="title"><div id="title-main"></div><div id="title-sub"></div></div>
+</div>
+
+<aside id="panel" role="complementary" aria-label="Cine Studio">
+  <header>
+    <b id="h-title"></b>
+    <span class="grow"></span>
+    <button id="btn-lang" class="mini" type="button"></button>
+    <button id="btn-close" class="mini" type="button">✕</button>
+  </header>
+  <div id="status"></div>
+  <div id="error" hidden></div>
+
+  <section id="sec-path">
+    <h3 data-i="path.h"></h3>
+    <div class="row">
+      <input id="in-name" type="text" maxlength="40" spellcheck="false" data-ph="path.name">
+      <button id="btn-new" type="button" data-i="path.new"></button>
+    </div>
+    <div class="row">
+      <select id="sel-saved"></select>
+      <button id="btn-load" type="button" data-i="path.load"></button>
+      <button id="btn-del" type="button" class="warn" data-i="path.delete"></button>
+    </div>
+    <div id="path-info" class="dim"></div>
+    <div id="keys"></div>
+    <div class="row">
+      <label class="dim" data-i="path.dt"></label>
+      <input id="in-dt" type="number" value="3" min="0.1" max="600" step="0.5" class="num">
+      <button id="btn-addkey" type="button" class="primary" data-i="path.add"></button>
+    </div>
+    <div class="row"><button id="btn-save" type="button" data-i="path.save"></button></div>
+  </section>
+
+  <section id="sec-play">
+    <h3 data-i="play.h"></h3>
+    <div class="row">
+      <button id="btn-play" type="button" class="primary" data-i="play.play"></button>
+      <button id="btn-pause" type="button" data-i="play.pause"></button>
+      <button id="btn-stop" type="button" data-i="play.stop"></button>
+      <select id="sel-speed">
+        <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+        <option value="2">2×</option><option value="4">4×</option>
+      </select>
+    </div>
+    <div class="row"><input id="rng-scrub" type="range" min="0" max="1" step="0.01" value="0"><span id="lbl-time" class="dim"></span></div>
+    <div class="row checks">
+      <label><input id="chk-loop" type="checkbox"><span data-i="play.loop"></span></label>
+      <label><input id="chk-bars" type="checkbox" checked><span data-i="play.bars"></span></label>
+      <label><input id="chk-fade" type="checkbox"><span data-i="play.fade"></span></label>
+    </div>
+  </section>
+
+  <section id="sec-dir">
+    <h3 data-i="dir.h"></h3>
+    <div class="row">
+      <select id="sel-style">
+        <option value="battle" data-i="dir.battle"></option>
+        <option value="follow" data-i="dir.follow"></option>
+        <option value="orbit" data-i="dir.orbit"></option>
+      </select>
+      <button id="btn-dir-start" type="button" class="primary" data-i="dir.start"></button>
+      <button id="btn-dir-stop" type="button" data-i="dir.stop"></button>
+    </div>
+    <div id="dir-info" class="dim"></div>
+    <div class="row checks">
+      <label><input id="chk-kill" type="checkbox"><span data-i="kill.on"></span></label>
+      <label><input id="chk-kill-slow" type="checkbox"><span data-i="kill.slow"></span></label>
+    </div>
+  </section>
+
+  <section id="sec-fx">
+    <h3 data-i="fx.h"></h3>
+    <div class="row">
+      <button id="btn-bars" type="button" data-i="fx.bars"></button>
+      <button id="btn-fade-black" type="button" data-i="fx.black"></button>
+      <button id="btn-fade-clear" type="button" data-i="fx.clear"></button>
+      <button id="btn-slow" type="button" data-i="fx.slow"></button>
+    </div>
+    <div class="row"><input id="in-ttext" type="text" maxlength="120" data-ph="fx.title"></div>
+    <div class="row">
+      <input id="in-tsub" type="text" maxlength="160" data-ph="fx.sub">
+      <button id="btn-title" type="button" data-i="fx.show"></button>
+    </div>
+  </section>
+
+  <section id="sec-photo">
+    <h3 data-i="photo.h"></h3>
+    <div class="row">
+      <button id="btn-photo-on" type="button" class="primary" data-i="photo.enter"></button>
+      <button id="btn-photo-off" type="button" data-i="photo.exit"></button>
+    </div>
+    <div id="looks"></div>
+    <div class="row">
+      <input id="in-shot" type="text" maxlength="40" spellcheck="false" data-ph="photo.name">
+      <button id="btn-shot" type="button" data-i="photo.shot"></button>
+    </div>
+    <div id="shot-info" class="dim"></div>
+  </section>
+
+  <footer class="dim" id="hotkeys"></footer>
+</aside>
+
+<script src="studio.js"></script>
+</body>
+</html>

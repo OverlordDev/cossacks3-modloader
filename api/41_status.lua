@@ -15,6 +15,12 @@
 
 status = {}
 
+-- Игровое время (секунды): одинаково на всех машинах. os.clock() здесь нельзя —
+-- это часы процесса, в сетевой партии сроки истекли бы в разное время (рассинхрон).
+local function gnow()
+    return tonumber(native.GetGameTime()) or 0
+end
+
 local active = {}   -- [h] = { [name] = { until=, next=, spec= } }
 local sub = nil
 local defs = {}
@@ -65,7 +71,7 @@ local function ensureTick()
     if sub then return end
     sub = events.on("game.tick", function()
         if not game.isInGame() then return end
-        local now = os.clock()
+        local now = gnow()
         for h, fx in pairs(active) do
             if not alive(h) then
                 active[h] = nil
@@ -140,7 +146,7 @@ function status.add(h, name, spec)
     if type(spec) ~= "table" then error("status.add: spec must be a table", 2) end
     local dur = tonumber(spec.duration or 10) or 10
     active[h] = active[h] or {}
-    active[h][name] = { until_ = os.clock() + dur, next = os.clock(),
+    active[h][name] = { until_ = gnow() + dur, next = gnow(),
                         spec = spec, def = def }
     if def.onApply then pcall(def.onApply, h, active[h][name]) end
     ensureTick()

@@ -14,6 +14,7 @@
 #include "Profiler.h"
 #include "LuaHost.h"
 #include "MemMap.h"
+#include "ScriptPatch.h"
 #include "ScriptRunner.h"
 #include "Text.h"
 
@@ -181,17 +182,23 @@ namespace
             "  .state <Name> [N]   код состояния GUI state machine (menu.aix): флаги и первые N строк\n"
             "  .hook <Name> [end]  событие gui.<Name> в начале (или в конце) состояния GUI\n"
             "  .events             счётчики событий\n"
+            "  .scripts            состояния game.exec: сколько state machine и состояний заведено, какие тексты не компилируются\n"
+            "  .patches            патчи скриптов игры, которые не легли (якорь не найден), сборка игры и когда патчи ложились в последний раз\n"
             "  .checksum           хеш скриптов для лобби: движка, чистый (без модлоадера) и сохранённый игрой\n"
             "  =<lua>              выполнить Lua:  =player().gold   =native.GetBuildVersion()\n"
             "  .lod [процент]      доля треугольников у юнитов (10..100): без числа — текущая, с числом — сменить на ходу\n"
+            "  .actorlod [НЕ РАБОТАЕТ, отключено] [НЕ РАБОТАЕТ, отключено] <актёр>   параметры LOD актёра: шейдеры, дистанции, imposter (результат в лог)\n"
+            "  .impostor [НЕ РАБОТАЕТ, отключено] [НЕ РАБОТАЕТ, отключено] <актёр|units> on|off      включить/выключить imposter-режим (эксперимент)\n"
+            "  .shaderlod [НЕ РАБОТАЕТ, отключено] [НЕ РАБОТАЕТ, отключено] <актёр|units> <min> <max> [minIM maxIM]   дистанции шейдерного LOD ('-' = не менять)\n"
+            "  .farlod [НЕ РАБОТАЕТ, отключено] [НЕ РАБОТАЕТ, отключено] <актёр|units> <дистанция|off>   дальше дистанции — шейдер без костей (эксперимент)\n"
             "  .mem                адресное пространство процесса: сколько занято/свободно (для \"out of memory\")\n"
+            "  .allocs             крупные выделения памяти игры: кто и сколько просил (с момента запуска)\n"
+            "  .dup                искать одинаковые блоки в памяти игры (сколько лежит копиями)\n"
+            "  .opens [reset]      сколько раз игра открывала одни и те же файлы\n"
             "  .content            нации и типы юнитов из content.lua модов\n"
             "  .content reload     перечитать content.lua (увидит следующая партия)\n"
             "  .mods               Lua-моды (modloader/mods/*/manifest.lua) и их статус\n"
             "  .lua reload         перезагрузить все Lua-моды\n"
-            "  .allocs             крупные выделения памяти игры: кто и сколько просил (с момента запуска)\n"
-            "  .dup                искать одинаковые блоки в памяти игры (сколько лежит копиями)\n"
-            "  .opens [reset]      сколько раз игра открывала одни и те же файлы\n"
             "  .natives            количество нативов\n"
             "  .crashtest [av]     отчёт о сбое вручную / настоящий сбой (пойманный) — проверка modloader\\crashes\n"
             "  .reload             перезагрузить модлоадер из свежей сборки (при инжекте через Cossacks3Loader.dll)\n"
@@ -203,6 +210,260 @@ namespace
     {
         ScriptRunner::Queue({ Utf8ToAnsi(code) });
     }
+
+    // ---------- эксперименты с LOD актёров движка (.actorlod / .impostor / .shaderlod) ----------
+    // Нативы библиотеки актёров принимают var-параметры, C++-вызов их не умеет — поэтому Pascal через ScriptRunner.
+    // Что означают поля — по именам нативов и по data/actors/ref/refobj.actor; в игре не проверено, для того и команды.
+
+    // Имена актёров юнитов: файлы data/actors/units/*.actor (имя актёра = имя файла, actors.lib).
+    std::vector<std::string> UnitActorNames()
+    {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::vector<std::string> out;
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(fs::path(exe).parent_path() / L"data" / L"actors" / L"units", ec))
+            if (e.is_regular_file() && e.path().extension() == ".actor")
+                out.push_back(e.path().stem().string());
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    // Цель команды: имя одного актёра или "units" — все актёры юнитов. Вызовы Apply('имя'); по одному на строку.
+    std::string ApplyCalls(const std::string& target)
+    {
+        std::string calls;
+        if (target == "units")
+            for (const std::string& n : UnitActorNames())
+                calls += "Apply('" + n + "');\n";
+        else
+            calls = "Apply('" + target + "');\n";
+        return calls;
+    }
+
+    // Число из аргумента команды -> выражение Pascal; "-" — не менять (оставить как есть).
+    std::string NumOr(const std::string& arg, const char* keep)
+    {
+        char* end = nullptr;
+        double v = strtod(arg.c_str(), &end);
+        if (arg.empty() || end == arg.c_str() || *end)
+            return keep;
+        char buf[64];
+        snprintf(buf, sizeof buf, "%.3f", v);
+        return buf;
+    }
+
+    std::string Replace(std::string text, const std::string& from, const std::string& to)
+    {
+        for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
+            text.replace(at, from.size(), to);
+        return text;
+    }
+
+    const char* const kActorDump = R"PAS(
+        var h : Integer = GetLibActorHandleByLibActorName('@NAME@');
+        Log('[actorlod] @NAME@: handle=' + IntToStr(h));
+        if (h <> 0) then
+        begin
+            var i, n : Integer;
+            var en : Boolean;
+            var cp : Integer;
+            var cpm : Float;
+            GetLibActorShaderLODListDataByHandle(h, en, cp, cpm);
+            n := GetLibActorShaderLODListCountByHandle(h);
+            Log('[actorlod] shader LOD list: entries=' + IntToStr(n) + ' enabled=' + BoolToStr(en) +
+                ' childpooled=' + IntToStr(cp) + ' poolmax=' + FloatToStr(cpm));
+            for i := 0 to n-1 do
+            begin
+                var sid, snb, sim : Integer;
+                var mdim, nrim : Boolean;
+                var mn, mx, mnim, mxim : Float;
+                GetLibActorShaderLODDataByHandleByIndex(h, i, sid, snb, sim, mdim, nrim, mn, mx, mnim, mxim);
+                Log('[actorlod]   entry ' + IntToStr(i) + ': shader=' + IntToStr(sid) + ' nobones=' + IntToStr(snb) +
+                    ' im=' + IntToStr(sim) + ' dist=' + FloatToStr(mn) + '..' + FloatToStr(mx) +
+                    ' distIM=' + FloatToStr(mnim) + '..' + FloatToStr(mxim) +
+                    ' matDisableIM=' + BoolToStr(mdim) + ' noRenderIM=' + BoolToStr(nrim));
+            end;
+            n := GetLibActorLODActorCollectionCountByHandle(h);
+            Log('[actorlod] LOD collections: ' + IntToStr(n));
+            for i := 0 to n-1 do
+            begin
+                var k, m, sx, sy, tx, ty : Integer;
+                m := GetLibActorLODActorCollectionCountLODByHandleByIndex(h, i);
+                GetLibActorLODActorCollectionImposterSamplesPerAxisByHandleByIndex(h, i, sx, sy);
+                GetLibActorLODActorCollectionImposterTextureSizeByHandleByIndex(h, i, tx, ty);
+                Log('[actorlod]   collection ' + IntToStr(i) + ': impostored=' +
+                    BoolToStr(GetLibActorLODActorCollectionImpostoredByHandleByIndex(h, i)) +
+                    ' lods=' + IntToStr(m) + ' samples=' + IntToStr(sx) + 'x' + IntToStr(sy) +
+                    ' texture=' + IntToStr(tx) + 'x' + IntToStr(ty));
+                for k := 0 to m-1 do
+                    Log('[actorlod]     lod ' + IntToStr(k) + ': dist ' +
+                        FloatToStr(GetLibActorLODActorCollectionDistanceMinByHandleByIndex(h, i, k)) + '..' +
+                        FloatToStr(GetLibActorLODActorCollectionDistanceMaxByHandleByIndex(h, i, k)));
+            end;
+        end;
+    )PAS";
+
+    const char* const kImpostor = R"PAS(
+        procedure Apply(const nm : String);
+        begin
+            var h : Integer = GetLibActorHandleByLibActorName(nm);
+            if (h = 0) then exit;
+            var i, tx, ty : Integer;
+            for i := 0 to GetLibActorLODActorCollectionCountByHandle(h)-1 do
+            begin
+                // Без imposter-текстуры (у юнитов она 0x0) включение роняет движок: чтение по нулевому указателю.
+                GetLibActorLODActorCollectionImposterTextureSizeByHandleByIndex(h, i, tx, ty);
+                if (tx > 0) and (ty > 0) then
+                    SetLibActorLODActorCollectionImpostoredByHandleByIndex(h, i, @ON@)
+                else
+                    Log('[impostor] ' + nm + ': нет imposter-текстуры, пропущен');
+            end;
+        end;
+        @CALLS@
+        Log('[impostor] @ON@ -> @TARGET@');
+    )PAS";
+
+    const char* const kShaderLod = R"PAS(
+        procedure Apply(const nm : String);
+        begin
+            var h : Integer = GetLibActorHandleByLibActorName(nm);
+            if (h = 0) then exit;
+            var i : Integer;
+            for i := 0 to GetLibActorShaderLODListCountByHandle(h)-1 do
+            begin
+                var sid, snb, sim : Integer;
+                var mdim, nrim : Boolean;
+                var mn, mx, mnim, mxim : Float;
+                GetLibActorShaderLODDataByHandleByIndex(h, i, sid, snb, sim, mdim, nrim, mn, mx, mnim, mxim);
+                mn := @MIN@;
+                mx := @MAX@;
+                mnim := @MINIM@;
+                mxim := @MAXIM@;
+                SetLibActorShaderLODDataByHandleByIndex(h, i, sid, snb, sim, mdim, nrim, mn, mx, mnim, mxim);
+            end;
+        end;
+        @CALLS@
+        Log('[shaderlod] @TARGET@: dist @MIN@..@MAX@ distIM @MINIM@..@MAXIM@');
+    )PAS";
+
+    // Вторая запись шейдерного LOD: до D — как есть, дальше — шейдер без костей (ShaderIDNoBones актёра).
+    // D = 2500 (максимум) возвращает исходное поведение: вторая запись остаётся, но её диапазон пуст.
+    const char* const kFarLod = R"PAS(
+        procedure Apply(const nm : String);
+        begin
+            var h : Integer = GetLibActorHandleByLibActorName(nm);
+            if (h = 0) then exit;
+            var n : Integer = GetLibActorShaderLODListCountByHandle(h);
+            if (n < 1) then exit;
+            var sid, snb, sim : Integer;
+            var mdim, nrim : Boolean;
+            var mn, mx, mnim, mxim : Float;
+            if (n = 1) then
+            begin
+                GetLibActorShaderLODDataByHandleByIndex(h, 0, sid, snb, sim, mdim, nrim, mn, mx, mnim, mxim);
+                if (snb < 0) then exit;
+                LibActorShaderLODListAddByHandle(h);
+                var s2, nb2, im2 : Integer;
+                s2 := snb; nb2 := snb; im2 := sim;
+                mn := 0; mx := 2500; mnim := 0; mxim := 2500;
+                SetLibActorShaderLODDataByHandleByIndex(h, 1, s2, nb2, im2, mdim, nrim, mn, mx, mnim, mxim);
+            end;
+            GetLibActorShaderLODDataByHandleByIndex(h, 0, sid, snb, sim, mdim, nrim, mn, mx, mnim, mxim);
+            mn := 0; mx := @D@; mnim := 0; mxim := @D@;
+            SetLibActorShaderLODDataByHandleByIndex(h, 0, sid, snb, sim, mdim, nrim, mn, mx, mnim, mxim);
+            GetLibActorShaderLODDataByHandleByIndex(h, 1, sid, snb, sim, mdim, nrim, mn, mx, mnim, mxim);
+            mn := @D@; mx := 2500; mnim := @D@; mxim := 2500;
+            SetLibActorShaderLODDataByHandleByIndex(h, 1, sid, snb, sim, mdim, nrim, mn, mx, mnim, mxim);
+        end;
+        @CALLS@
+        Log('[farlod] @TARGET@: shader with bones up to @D@, no bones beyond');
+    )PAS";
+
+    std::vector<std::string> SplitWords(const std::string& s)
+    {
+        std::vector<std::string> out;
+        size_t i = 0;
+        while (i < s.size())
+        {
+            while (i < s.size() && s[i] == ' ')
+                ++i;
+            size_t j = i;
+            while (j < s.size() && s[j] != ' ')
+                ++j;
+            if (j > i)
+                out.push_back(s.substr(i, j - i));
+            i = j;
+        }
+        return out;
+    }
+
+    // ОТКЛЮЧЕНО, НЕ РАБОТАЕТ: .impostor и .farlod роняют игру (ACCESS_VIOLATION в движке), .shaderlod ничего
+    // не дал, .actorlod — только просмотр. Код оставлен как заметка о том, что уже пробовали; в репозиторий
+    // не коммитится. Чтобы включить для отладки — kActorLodExperiments = true (и быть готовым к падению).
+    constexpr bool kActorLodExperiments = false;
+
+    void ActorLodCommand(const std::string& cmd, const std::string& arg)
+    {
+        if (!kActorLodExperiments)
+        {
+            Console::Print(".%s: отключено — не работает (роняет игру / не даёт эффекта)", cmd.c_str());
+            return;
+        }
+        std::vector<std::string> w = SplitWords(arg);
+        if (cmd == "actorlod")
+        {
+            if (w.empty())
+            {
+                Console::Print("Usage: .actorlod <имя актёра>   например: .actorlod musketeer18");
+                return;
+            }
+            RunCode(Replace(kActorDump, "@NAME@", w[0]));
+        }
+        else if (cmd == "impostor")
+        {
+            if (w.size() < 2 || (w[1] != "on" && w[1] != "off"))
+            {
+                Console::Print("Usage: .impostor <актёр|units> on|off  — включить/выключить imposter-режим (спрайты вместо мешей)");
+                return;
+            }
+            std::string code = Replace(kImpostor, "@ON@", w[1] == "on" ? "True" : "False");
+            code = Replace(code, "@TARGET@", w[0]);
+            RunCode(Replace(code, "@CALLS@", ApplyCalls(w[0])));
+        }
+        else if (cmd == "farlod")
+        {
+            if (w.size() < 2)
+            {
+                Console::Print("Usage: .farlod <актёр|units> <дистанция|off>  — дальше дистанции шейдер без костей");
+                return;
+            }
+            std::string dist = w[1] == "off" ? "2500.000" : NumOr(w[1], "");
+            if (dist.empty())
+            {
+                Console::Print(".farlod: дистанция должна быть числом или off");
+                return;
+            }
+            std::string code = Replace(kFarLod, "@D@", dist);
+            code = Replace(code, "@TARGET@", w[0]);
+            RunCode(Replace(code, "@CALLS@", ApplyCalls(w[0])));
+        }
+        else // shaderlod
+        {
+            if (w.size() < 3)
+            {
+                Console::Print("Usage: .shaderlod <актёр|units> <mindist> <maxdist> [mindistIM maxdistIM]   ('-' = не менять)");
+                return;
+            }
+            std::string code = Replace(kShaderLod, "@MIN@", NumOr(w[1], "mn"));
+            code = Replace(code, "@MAX@", NumOr(w[2], "mx"));
+            code = Replace(code, "@MINIM@", NumOr(w.size() > 3 ? w[3] : "-", "mnim"));
+            code = Replace(code, "@MAXIM@", NumOr(w.size() > 4 ? w[4] : "-", "mxim"));
+            code = Replace(code, "@TARGET@", w[0]);
+            RunCode(Replace(code, "@CALLS@", ApplyCalls(w[0])));
+        }
+    }
+
 
     void OnLine(const std::string& raw)
     {
@@ -270,6 +531,10 @@ namespace
                 ModCheck::Print();
             else if (cmd == "events")
                 Events::PrintStats();
+            else if (cmd == "scripts")
+                ScriptRunner::PrintStats();
+            else if (cmd == "patches")
+                ScriptPatch::PrintReport();
             else if (cmd == "checksum")
                 Checksum::Print();
             else if (cmd == "mods")
@@ -293,6 +558,14 @@ namespace
                 Assets::Print();
             else if (cmd == "mem")
                 MemMap::Print();
+            else if (cmd == "allocs")
+                MemMap::PrintAllocs();
+            else if (cmd == "dup")
+                MemMap::PrintDuplicates();
+            else if (cmd == "opens")
+                Assets::PrintOpens(arg == "reset");
+            else if (cmd == "actorlod" || cmd == "impostor" || cmd == "shaderlod" || cmd == "farlod")
+                ActorLodCommand(cmd, arg);
             else if (cmd == "lod")
             {
                 if (arg.empty())
@@ -462,9 +735,3 @@ DevConsole::ExitRequest DevConsole::GetExitRequest()
 {
     return g_exit;
 }
-            else if (cmd == "allocs")
-                MemMap::PrintAllocs();
-            else if (cmd == "dup")
-                MemMap::PrintDuplicates();
-            else if (cmd == "opens")
-                Assets::PrintOpens(arg == "reset");

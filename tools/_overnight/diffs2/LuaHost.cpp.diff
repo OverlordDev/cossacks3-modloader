@@ -1,0 +1,147 @@
+--- tools/_overnight/step6/core/LuaHost.cpp	2026-10-08 22:11:33.895401900 +0300
++++ "Modloader For Cossacks 3/core/LuaHost.cpp"	2026-10-08 22:27:22.458601900 +0300
+@@ -12,6 +12,7 @@
+ #include "Game.h"
+ #include "GfxApi.h"
+ #include "JsonLua.h"
++#include "ModFile.h"
+ #include "NativeCall.h"
+ #include "Net.h"
+ #include "PostFx.h"
+@@ -129,6 +130,24 @@
+         return state;
+     }
+ 
++    // modloader/modorder.txt: строки "id=priority" — порядок загрузки, выбранный игроком в ModHub (вкладка «Установленные»).
++    // Перекрывает priority из manifest.lua у модов из mods/; тот же файл читает Assets для замены файлов и патчей.
++    std::map<std::string, int> LoadOrderOverrides()
++    {
++        std::map<std::string, int> ov;
++        std::ifstream in(ModsDir().parent_path() / L"modorder.txt");
++        std::string line;
++        while (std::getline(in, line))
++        {
++            if (!line.empty() && line.back() == '\r')
++                line.pop_back();
++            size_t eq = line.find('=');
++            if (!line.empty() && line[0] != '#' && eq != std::string::npos && eq > 0)
++                ov[line.substr(0, eq)] = atoi(line.c_str() + eq + 1);
++        }
++        return ov;
++    }
++
+     void SaveModState(const std::map<std::string, bool>& state)
+     {
+         std::ofstream out(StateFile(), std::ios::trunc);
+@@ -692,6 +711,23 @@
+             Call(4, 0, who);
+             return;
+         }
++        // Страж урона (до удара): function(event, attacker, target, damage); true — отменить удар. Подписчиков нет,
++        // пока мод не попросит (diplomacy.guard{ damage = "block" }). Решение обязано быть одинаковым на всех машинах.
++        if (event == "unit.damage.guard")
++        {
++            int a = 0, t = 0, d = 0;
++            sscanf_s(payload.c_str(), "%d|%d|%d", &a, &t, &d);
++            lua_pushinteger(L, a);
++            lua_pushinteger(L, t);
++            lua_pushinteger(L, d);
++            if (Call(4, 1, who))
++            {
++                if (lua_isboolean(L, -1) && lua_toboolean(L, -1)) // только настоящее true: случайный truthy-результат не отменяет
++                    Events::RequestBlock();
++                lua_pop(L, 1);
++            }
++            return;
++        }
+         // Приказ любому юниту (игрок, ИИ, сеть): function(event, handle, type, target, x, z); true — отменить.
+         if (event == "unit.order")
+         {
+@@ -1397,7 +1433,8 @@
+         Mod* mod = ModFromUpvalue(L);
+         std::string sub = luaL_optstring(L, 1, "");
+         // Только внутри мода: ".." и абсолютные пути не пропускаем.
+-        if (sub.find("..") != std::string::npos || sub.find(':') != std::string::npos)
++        if (sub.find("..") != std::string::npos || sub.find(':') != std::string::npos ||
++            (!sub.empty() && (sub[0] == '/' || sub[0] == '\\')))
+             return luaL_error(L, "mod.files: only folders inside the mod are allowed");
+ 
+         fs::path dir = sub.empty() ? mod->dir : mod->dir / fs::path(sub);
+@@ -1428,6 +1465,25 @@
+         return 1;
+     }
+ 
++    // mod.read("locale/ru.json") -> текст файла или nil, "причина". Файл строго внутри папки мода и до 1 МБ
++    // (core/ModFile.cpp: без "..", дисков и абсолютных путей; symlink/junction наружу не пускают — проверяется итоговый
++    // путь открытого файла). Нужен api/86_locale.lua; заодно годится для любых данных мода (таблицы, JSON).
++    // Содержимое — сырые байты: разбор и кодировка на стороне мода. Любая сторона (client/server/shared).
++    int l_modRead(lua_State* L)
++    {
++        Mod* mod = ModFromUpvalue(L);
++        std::string rel = luaL_checkstring(L, 1);
++        std::string data, error;
++        if (!ModFile::Read(mod->dir, rel, &data, &error))
++        {
++            lua_pushnil(L);
++            lua_pushfstring(L, "mod.read: %s", error.c_str());
++            return 2;
++        }
++        lua_pushlstring(L, data.data(), data.size());
++        return 1;
++    }
++
+     // ---------- API: web ----------
+ 
+     // web.open("menu") — страница <папка мода>/web/menu.html. Можно передать и полный адрес.
+@@ -3106,6 +3162,7 @@
+         lua_newtable(L); // mod — информация о себе и свои файлы
+         SetFunc("files", l_modFiles, modIndex, side);
+         SetFunc("path", l_modPath, modIndex, side);
++        SetFunc("read", l_modRead, modIndex, side);
+         lua_setfield(L, -2, "mod");
+ 
+         lua_newtable(L); // savedata — данные мода внутри сейва игры
+@@ -3257,6 +3314,12 @@
+         mod.priority = lua_isinteger(L, -1) ? static_cast<int>(lua_tointeger(L, -1)) : 0;
+         bool badPriority = !lua_isnil(L, -1) && !lua_isinteger(L, -1);
+         lua_pop(L, 1);
++        if (!mod.builtin && !badPriority)
++        {
++            auto ov = LoadOrderOverrides();
++            if (auto it = ov.find(mod.id); it != ov.end())
++                mod.priority = it->second;
++        }
+         lua_getfield(L, t, "requires");
+         if (lua_isstring(L, -1))
+             mod.dependencies.push_back(lua_tostring(L, -1));
+@@ -3834,15 +3897,9 @@
+     if (!L)
+         return "lua is not started";
+ 
+-    JsonLua::Json args;
+-    try
+-    {
+-        args = JsonLua::Json::parse(argsJson.empty() ? "[]" : argsJson);
+-    }
+-    catch (const std::exception&)
+-    {
+-        return "arguments are not valid JSON";
+-    }
++    JsonLua::Json args = JsonLua::ParseSafe(argsJson.empty() ? "[]" : argsJson, 256 * 1024);
++    if (args.is_discarded())
++        return "arguments are not valid JSON (or nested deeper than 32 levels)";
+     constexpr size_t kMaxArgs = 32;
+     if (!args.is_array() || args.size() > kMaxArgs)
+         return "arguments must be a JSON array of at most 32 values";
+@@ -3878,9 +3935,9 @@
+         *ok = false;
+     if (!L)
+         return "lua is not started";
+-    JsonLua::Json arg = JsonLua::Json::parse(argJson.empty() ? "null" : argJson, nullptr, false);
++    JsonLua::Json arg = JsonLua::ParseSafe(argJson.empty() ? "null" : argJson, 256 * 1024);
+     if (arg.is_discarded())
+-        return "payload is not valid JSON";
++        return "payload is not valid JSON (or nested deeper than 32 levels)";
+ 
+     // ui.rpc живёт в клиентской таблице ui: консольное окружение держит ту же таблицу (см. Start).
+     int top = lua_gettop(L);

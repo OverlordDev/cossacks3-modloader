@@ -11,6 +11,9 @@ namespace
     constexpr uintptr_t VaApplyItem     = 0x5D3FB8; // (eax = пресет, edx = TXPHDR, cl = 1) — перелить в шейдеры
     constexpr uintptr_t VaSetGammaTex   = 0x5D56EC; // (eax = пресет, edx = имя) — имя LUT + сброс загруженной
     constexpr uintptr_t VaGetRenderTree = 0x7101F0; // (eax = проект) -> дерево рендера
+    constexpr uintptr_t VaSetHdrType    = 0x5DB274; // TXRenderTree.SetHDRType (eax = дерево, dl = тип)
+    constexpr uintptr_t VaHdrSupport    = 0x5D30B8; // TXPHDR.GetHDRSupport () -> al
+    constexpr uintptr_t OffTreeHdrType  = 0x14D;  // дерево рендера -> тип HDR (1 — псевдо-HDR)
 
     constexpr uintptr_t OffProject       = 0x4C;  // движок скриптов -> проект
     constexpr uintptr_t OffTreeHdrOwner  = 0x148; // дерево рендера -> владелец пост-обработки
@@ -84,6 +87,25 @@ namespace
     }
 
     uint8_t* FieldPtr(uint8_t* item, const Layout& f) { return item + f.offset; }
+
+    uint8_t* RenderTree()
+    {
+        uint8_t* engine = Engine::ScriptEngine();
+        if (!engine)
+            return nullptr;
+        uint8_t* project = *reinterpret_cast<uint8_t**>(engine + OffProject);
+        if (!project)
+            return nullptr;
+        void* fn = GameApi::Addr(VaGetRenderTree);
+        uint8_t* tree;
+        __asm
+        {
+            mov eax, project
+            call fn
+            mov tree, eax
+        }
+        return tree;
+    }
 
     uint8_t* Collection()
     {
@@ -277,6 +299,47 @@ bool PostFx::Apply(int index, std::string* error)
         mov eax, item
         mov edx, hdr
         mov cl, 1
+        call fn
+    }
+    return true;
+}
+
+PostFx::Status PostFx::GetStatus()
+{
+    Status st;
+    uint8_t* tree = RenderTree();
+    uint8_t* collection = Collection();
+    if (!tree || !collection)
+        return st;
+    st.valid = true;
+    st.hdrType = *(tree + OffTreeHdrType);
+
+    void* support = GameApi::Addr(VaHdrSupport);
+    uint8_t ok;
+    __asm
+    {
+        call support
+        mov ok, al
+    }
+    st.hardware = ok != 0;
+
+    uint8_t* hdr = *reinterpret_cast<uint8_t**>(collection + OffCollHdr);
+    st.phdrEnabled = hdr && *(hdr + 0x40) != 0;
+    uint8_t* item = Resolve(-1, nullptr);
+    st.presetEnabled = item && *(item + 0x08) != 0;
+    return st;
+}
+
+bool PostFx::EnableHdrPipeline()
+{
+    uint8_t* tree = RenderTree();
+    if (!tree)
+        return false;
+    void* fn = GameApi::Addr(VaSetHdrType);
+    __asm
+    {
+        mov eax, tree
+        mov dl, 1
         call fn
     }
     return true;

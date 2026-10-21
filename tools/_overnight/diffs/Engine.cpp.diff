@@ -1,0 +1,42 @@
+--- step5/core/Engine.cpp	2026-10-08 21:54:38.897543300 +0300
++++ "../../Modloader For Cossacks 3/core/Engine.cpp"	2026-10-08 21:55:36.822503800 +0300
+@@ -83,6 +83,39 @@
+     return reinterpret_cast<uint8_t*>(getGuiSm());
+ }
+ 
++uint8_t* Engine::MapStateMachine()
++{
++    if (!Ready())
++        return nullptr;
++    auto getMapSm = reinterpret_cast<GameApi::GetIntFn>(GameApi::Addr(GameApi::Va::StateMachineGetMapSMHandle));
++    uint8_t* sm = nullptr;
++    __try
++    {
++        sm = reinterpret_cast<uint8_t*>(getMapSm());
++    }
++    __except (EXCEPTION_EXECUTE_HANDLER)
++    {
++        sm = nullptr;
++    }
++    return sm;
++}
++
++bool Engine::StateMachineAlive(uint8_t* sm)
++{
++    if (!sm)
++        return false;
++    bool alive = false;
++    __try
++    {
++        alive = StateCount(sm) >= 0;
++    }
++    __except (EXCEPTION_EXECUTE_HANDLER)
++    {
++        alive = false;
++    }
++    return alive;
++}
++
+ int Engine::StateIndex(uint8_t* sm, const char* delphiName)
+ {
+     void* fn = GameApi::Addr(GameApi::Va::SMStateIndexByName);

@@ -1,0 +1,82 @@
+--- tools/_overnight/step6/core/JsonLua.cpp	2026-10-08 22:11:33.890311100 +0300
++++ "Modloader For Cossacks 3/core/JsonLua.cpp"	2026-10-08 22:13:20.283958800 +0300
+@@ -82,9 +82,55 @@
+     }
+ }
+ 
+-void JsonLua::ToLua(lua_State* L, const Json& j)
++JsonLua::Json JsonLua::ParseSafe(const std::string& text, size_t maxBytes, int maxDepth, std::string* error)
+ {
++    auto fail = [&](const char* why) {
++        if (error)
++            *error = why;
++        return Json(Json::value_t::discarded);
++    };
++    if (text.size() > maxBytes)
++        return fail("JSON is too large");
++    // Глубина считается по скобкам вне строк; битый JSON этот обход пропустит, а разбор отвергнет.
++    int depth = 0;
++    bool inString = false, escape = false;
++    for (char c : text)
++    {
++        if (inString)
++        {
++            if (escape)
++                escape = false;
++            else if (c == '\\')
++                escape = true;
++            else if (c == '"')
++                inString = false;
++            continue;
++        }
++        if (c == '"')
++            inString = true;
++        else if (c == '[' || c == '{')
++        {
++            if (++depth > maxDepth)
++                return fail("JSON is nested too deeply");
++        }
++        else if ((c == ']' || c == '}') && depth > 0)
++            --depth;
++    }
++    Json j = Json::parse(text, nullptr, false);
++    if (j.is_discarded())
++        return fail("invalid JSON");
++    return j;
++}
++
++bool JsonLua::ToLua(lua_State* L, const Json& j, int depth)
++{
++    if (depth > kMaxDepth)
++    {
++        lua_pushnil(L);
++        return false;
++    }
+     luaL_checkstack(L, 4, "json: too deep");
++    bool whole = true;
+     switch (j.type())
+     {
+     case Json::value_t::null: lua_pushnil(L); break;
+@@ -104,7 +150,7 @@
+         int i = 1;
+         for (const Json& e : j)
+         {
+-            ToLua(L, e);
++            whole &= ToLua(L, e, depth + 1);
+             lua_rawseti(L, -2, i++);
+         }
+         break;
+@@ -114,11 +160,12 @@
+         lua_createtable(L, 0, static_cast<int>(j.size()));
+         for (auto it = j.begin(); it != j.end(); ++it)
+         {
+-            ToLua(L, it.value());
++            whole &= ToLua(L, it.value(), depth + 1);
+             lua_setfield(L, -2, it.key().c_str());
+         }
+         break;
+     }
+     default: lua_pushnil(L); break;
+     }
++    return whole;
+ }

@@ -56,6 +56,10 @@ int main(int argc, char** argv)
 
     if (mode == "osm")
     {
+        // model_test osm <in.glb> <outdir> [--yaw <градусы>]
+        for (int i = 4; i + 1 < argc; ++i)
+            if (std::string(argv[i]) == "--yaw")
+                ModelConvert::SetYaw(std::atof(argv[i + 1]));
         ModelConvert::Atlas atlas;
         bool first = true;
         for (const std::string& part : ModelConvert::GlbParts(glb))
@@ -85,23 +89,66 @@ int main(int argc, char** argv)
     }
     if (mode == "oss")
     {
-        // model_test oss <in.glb> <outdir> [part] [scale] [--fill <parent.aaf>]
-        std::string part = argc > 4 && std::string(argv[4]) != "--fill" ? argv[4] : "";
-        float scale = argc > 5 && std::string(argv[5]) != "--fill" ? static_cast<float>(std::atof(argv[5])) : 1.f;
+        // model_test oss <in.glb> <outdir> [part] [scale] [--fill <parent.aaf>] [--yaw <градусы>]
+        // Позиционные [part] [scale] идут до опций (--fill, --yaw), у опций есть значение — его за позиционный не считаем.
+        auto isOption = [&](int i) { return i < argc && std::string(argv[i]).rfind("--", 0) == 0; };
+        std::string part = argc > 4 && !isOption(4) ? argv[4] : "";
+        float scale = argc > 5 && !isOption(4) && !isOption(5) ? static_cast<float>(std::atof(argv[5])) : 1.f;
         std::string fillFrom;
+        for (int i = 4; i + 1 < argc; ++i)
+            if (std::string(argv[i]) == "--yaw")
+                ModelConvert::SetYaw(std::atof(argv[i + 1]));
         for (int i = 4; i + 1 < argc; ++i)
             if (std::string(argv[i]) == "--fill")
                 fillFrom = ReadFile(argv[i + 1]);
+        // Настройки клипов персонажа (как model = { clips = ..., animations = ... } в content.lua):
+        //   --unit                    включить их (угадывание ролей, «на месте», падение при смерти)
+        //   --role walk=Running       роль игры = анимация файла (можно несколько)
+        //   --extra walk=file.glb[:Имя анимации]   анимация из другого .glb на том же скелете (можно несколько)
+        //   --no-guess --keep-drift --no-fall      выключить угадывание / «на месте» / падение
+        ModelConvert::AnimOptions anim;
+        bool useAnim = false;
+        for (int i = 4; i < argc; ++i)
+        {
+            std::string a = argv[i];
+            if (a == "--unit")
+                useAnim = true;
+            else if (a == "--no-guess")
+                useAnim = true, anim.guessRoles = false;
+            else if (a == "--keep-drift")
+                useAnim = true, anim.inPlace = false;
+            else if (a == "--no-fall")
+                useAnim = true, anim.fallDeath = false;
+            else if ((a == "--role" || a == "--extra") && i + 1 < argc)
+            {
+                useAnim = true;
+                std::string v = argv[++i];
+                size_t eq = v.find('=');
+                if (eq == std::string::npos)
+                    continue;
+                if (a == "--role")
+                    anim.roles.push_back({ v.substr(0, eq), v.substr(eq + 1) });
+                else
+                {
+                    std::string file = v.substr(eq + 1), name;
+                    if (size_t colon = file.find(':', 2); colon != std::string::npos) // после диска (C:\...) двоеточие не считаем
+                        name = file.substr(colon + 1), file.resize(colon);
+                    anim.extra.push_back({ v.substr(0, eq), ReadFile(file.c_str()), name, file });
+                }
+            }
+        }
         std::string oss, err;
         std::vector<ModelConvert::Clip> clips;
         std::vector<std::string> notes;
         ModelConvert::SkelStats st;
         ModelConvert::Atlas atlas;
-        if (!ModelConvert::GlbToOss(glb, part, &oss, &clips, &atlas, 0, scale, &st, &notes, &err))
+        if (!ModelConvert::GlbToOss(glb, part, &oss, &clips, &atlas, 0, scale, &st, &notes, &err, useAnim ? &anim : nullptr))
         {
             std::printf("ERROR %s\n", err.c_str());
             return 1;
         }
+        for (const std::string& i : anim.info)
+            std::printf("info: %s\n", i.c_str());
         if (!fillFrom.empty())
         {
             std::vector<std::string> filled;

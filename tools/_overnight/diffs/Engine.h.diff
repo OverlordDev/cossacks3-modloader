@@ -1,0 +1,14 @@
+--- step5/core/Engine.h	2026-10-08 21:54:38.942271500 +0300
++++ "../../Modloader For Cossacks 3/core/Engine.h"	2026-10-08 21:55:36.821467700 +0300
+@@ -13,6 +13,11 @@
+     // (0x7101F0). nullptr, пока проект не загружен.
+     uint8_t* RenderTree();
+     uint8_t* GuiStateMachine();                             // TXStateMachine главного меню/интерфейса (menu.aix)
++    // TXStateMachine карты (игровая партия). nullptr, пока движок не готов или партии нет. В игре НЕ проверено:
++    // адрес и сигнатура взяты из NativesTable.inc (function StateMachineGetMapSMHandle: Integer).
++    uint8_t* MapStateMachine();
++    // Отвечает ли указатель как state machine (SEH-проба StateCount): карта умирает вместе с партией.
++    bool StateMachineAlive(uint8_t* sm);
+ 
+     int StateIndex(uint8_t* sm, const char* delphiName);    // -1, если нет
+     uint8_t* StateByIndex(uint8_t* sm, int index);

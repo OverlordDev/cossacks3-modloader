@@ -5038,6 +5038,88 @@ gfx.fog{ density = 2.0, power = 1.2, finish = 3000 }   -- записать (fini
 local f = gfx.fog()                                    -- { enabled = true, density = 2.0, ... }
 ```
 
+**Цвет солнца и тумана** (`core/EnvColors.*`, *в игре не проверено*). Движок берёт их из статических цветовых
+таблиц `data/env/colors/colors.lib` (0 default, 1 yellow, 2 red, 3 blue, 4 gray, 5 dark, 6 winter, 7 desert):
+`gfx.light{ table = N }` выбирает таблицу, `gfx.env.set(поле, значение [, таблица])` правит её поля прямо в
+памяти. Цвет — `{r, g, b[, a]}` 0..255; поля называются как в файле (`LSDiffuse`, `LSAmbient`, `LSSpecular`,
+`Ambient`, `Fog`, `SkyDomeHorizon`, `SkyDomeTop`, `CloudColor`, …, плюс числа `FogStart`/`FogEnd`/`FogMode`).
+Если таблица не выбрана (`table = -1`), цвет идёт из палитры по времени суток и править нечего.
+
+```lua
+gfx.light{ table = 5 }
+gfx.sun{ diffuse = {255, 120, 60}, ambient = {90, 60, 50} }   -- обёртка над LSDiffuse/LSAmbient/LSSpecular
+gfx.fogColor{ 120, 140, 170 }
+gfx.env.get("LSDiffuse")        -- { 255, 120, 60, 255 }
+gfx.env.fields()                -- все поля; gfx.env.info() -> сколько таблиц, номер текущей
+```
+
+**Ночь** (в игре не проверено): `gfx.night{}` затемняет текущую цветовую таблицу — лунный свет вместо солнца,
+почти чёрное небо, тёмный туман, чуть больше bloom. `level` 0..1 (0 — день), `moon = {r,g,b}`, `fog = false`
+(не трогать расстояния тумана), `post = false` (не трогать пост-обработку). `gfx.night(false)` возвращает исходные
+значения, `gfx.night()` — включена ли и с каким уровнем.
+
+```lua
+gfx.night{}                       -- полная ночь
+gfx.night{ level = 0.6 }          -- вечер
+gfx.night(false)                  -- день
+```
+
+**Свет на объектах, вспышки и тени** (`core/Lights.*`; *привязка и тени в игре не проверены*). Самодельный источник можно
+привязать к объекту игры: он едет вместе с ним и гаснет, когда объект исчез (при `keep = true` остаётся на месте).
+`ttl` — срок жизни в секундах (с `fade` яркость плавно падает): вспышка выстрела, взрыв. Тени экранные: луч от каждой
+точки к источнику шагается по буферу глубины, поэтому тень отбрасывает всё, что видно на экране, но не скрытое
+или за кадром. Свои карты теней не строятся.
+
+```lua
+local id = gfx.lights.add{ follow = handle, dy = 3, radius = 30, color = {255, 190, 110} } -- handle — хендл объекта игры
+gfx.lights.set(id, { follow = 0 })                                  -- отвязать (оставить на месте)
+gfx.lights.onNearest{ radius = 30 }                                 -- на ближайшем к середине экрана объекте
+gfx.lights.flash{ x = 100, y = 4, z = 80, radius = 25, ttl = 0.4 }  -- вспышка: сама гаснет (по умолчанию 0.5 с)
+local h, dist = gfx.lights.nearest(x, z, 30)                        -- ближайший объект в радиусе (хендл для follow)
+gfx.lights.shadows{ strength = 0.9, steps = 24, bias = 0.35, thickness = 9 }  -- общие настройки теней; без аргумента — прочитать
+gfx.lights.add{ x = 1, y = 5, z = 1, shadow = false }               -- этот источник тени не отбрасывает
+local x, y, z = gfx.viewCenter()                                    -- точка земли в середине экрана
+local x, y, z = gfx.objectPosition(handle)                          -- положение объекта (nil — объекта нет)
+```
+
+Настройки теней: `strength` — глубина тени (0 — выключены), `steps` — шагов луча (4–32), `bias` — подъём над
+поверхностью (увеличьте, если поверхности затеняют сами себя полосами), `thickness` — толщина преграды (дальше луч
+считает, что прошёл за ней). `gfx.lights.here{}` теперь ставит свет в середину экрана, а не в цель камеры.
+
+**Гизмо** (`core/Gizmo.*`, меню Insert → Debug; *в игре не проверено*). Контурные фигуры поверх 3D-сцены, чтобы видеть
+то, что в игре невидимо: радиус света, collision radius, bounding sphere, размер выделения, рамки объектов, свои
+линии. Рисуются внутри кадра игры сразу после сцены, поэтому честно перекрываются рельефом и зданиями: видимая часть
+яркая, скрытая бледная (`xray`). Подписи (имена, радиусы) рисует ImGui поверх кадра.
+
+```lua
+-- свои фигуры: возвращают id, ttl — секунды (без него — пока не удалишь)
+local id = gfx.gizmo.sphere{ at = {100, 5, 80}, radius = 12, color = {1, 0.4, 0.2, 0.9}, label = "точка" }
+gfx.gizmo.line{ from = {0, 1, 0}, to = {40, 1, 0}, color = {1, 0, 0}, ttl = 5 }
+gfx.gizmo.circle{ at = {50, 0.1, 50}, radius = 8, axis = "y" }     -- на земле; axis "x"/"z" — стоящий круг
+gfx.gizmo.box{ min = {10, 0, 10}, max = {14, 6, 16} }
+gfx.gizmo.arrow{ from = {0, 0, 0}, to = {0, 5, 0} }                -- gfx.gizmo.cross{ at=, size= }, gfx.gizmo.text{ at=, text= }
+gfx.gizmo.remove(id)     gfx.gizmo.clear()     gfx.gizmo.count()
+gfx.gizmo.ranges()                                                  -- кольца дальностей выделенных юнитов (нужна сторона server/shared)
+gfx.gizmo.ranges(handle, { ttl = 60, vision = 0.01 })               -- vision — множитель к числу зрения (единицы неизвестны)
+
+-- слои: что показывать у объектов вокруг точки, куда смотрит камера
+gfx.gizmo.layers{ collision = true, selection = true, bounding = false, boxes = false, names = false,
+                  lights = true, range = 60, maxObjects = 300 }
+gfx.gizmo.colors{ collision = {0.2, 0.9, 1, 0.9} }                  -- слои: light, lightRing, collision, bounding, selection, box, origin
+gfx.gizmo.layers()                                                  -- все настройки; gfx.gizmo.stats() — что и сколько нарисовано
+gfx.gizmo.engine{ collision = true, topology = true }               -- родные оверлеи движка: сетка коллизий и топология поиска пути
+```
+
+Что именно показывает каждый слой: `collision` — круг на земле с радиусом, по которому игра проверяет столкновения
+объекта (`GetGameObjectCollisionRadiusByHandle`); `selection` — размер выделения; `bounding` — сфера отсечения;
+`boxes` — `CustomBoundingAABB` объекта, повёрнутый вместе с ним (есть не у всех; если рамки повёрнуты не так,
+крутите `boxYaw`/`boxMirror`); `lights` — сфера радиуса самодельных источников (`gfx.lights`), половинная сфера
+(там свет вчетверо слабее), отвес и круг охвата на земле. Показываются объекты, которые игра хранит как объекты
+(юниты, здания, деревья, шахты, снаряды); частицы (свечение трассера) объектами не являются и пока не обводятся.
+Родные оверлеи движка (`gfx.gizmo.engine`) рисует сам движок (класс TXWorldViewer); если в этом режиме ему не выданы
+карта и топология, он ничего не нарисует. В самой игре уже есть и свои отладочные нативы (`dbg.line`, `dbg.box`,
+`dbg.sphere`, `dbg.axis` в api/34_dbg.lua): их рисует сам движок, как именно (перекрытие, подписи) — не проверялось.
+
 | Группа | Ключи |
 | --- | --- |
 | `post` | `preset` (запись в posteffects.lib), `preset2`, `ssao`, `dof` |

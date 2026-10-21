@@ -42,9 +42,17 @@ namespace
         std::string file, image; // внутри мода
         bool playerColor = false;
         bool directFrames = false; // frames = "direct": обычный кватернион кадров (аварийный переключатель)
+        double rotate = 0;         // rotate = градусы: повернуть модель вокруг вертикали (лицо не по -Y)
         bool keepChildren = false; // оставить присоединённые части родителя (лошадь, колёса) — по умолчанию гасим
         double scale = 1.0;
         unsigned maxTexture = 0; // 0 — 512 (у юнитов игры 512x512)
+        // Клипы персонажа из чужих анимаций (см. ModelConvert::AnimOptions и CHARACTERS.md):
+        std::vector<std::pair<std::string, std::string>> clips; // clips = { walk = "Running" }: роль игры -> анимация файла
+        struct ExtraFile { std::string clip, file, animation; };
+        std::vector<ExtraFile> animations;                      // animations = { walk = "models/walk.glb" }: анимации из других .glb
+        bool guessClips = true; // guess_clips: роль угадывается по имени анимации
+        bool inPlace = true;    // in_place: убрать из ходьбы/бега/покоя запечённое движение вперёд
+        bool fallDeath = true;  // fall_death: нет клипа смерти — падение назад
     };
 
     struct UnitDef
@@ -81,6 +89,7 @@ namespace
         unsigned maxTexture = 0; // предел стороны текстуры модели (0 — по умолчанию)
         bool family = true;      // прятать части здания, которых нет в .glb
         bool directFrames = false; // frames = "direct" — см. ModelConvert::SetDirectFrames
+        double rotate = 0;         // rotate — см. ModelConvert::SetYaw
     };
     std::vector<ModelDef> g_models;
 
@@ -290,6 +299,10 @@ namespace
                     m.family = lua_toboolean(L, -1) != 0;
                 lua_pop(L, 1);
                 m.directFrames = FieldString(L, t, "frames") == "direct";
+                lua_getfield(L, t, "rotate");
+                if (lua_isnumber(L, -1))
+                    m.rotate = lua_tonumber(L, -1);
+                lua_pop(L, 1);
                 auto inside = [](const std::string& p) { return !p.empty() && p.find("..") == std::string::npos && p.find(':') == std::string::npos; };
                 if (!inside(m.file) || !inside(m.osm) || (!m.texture.empty() && !inside(m.texture)) || (!m.image.empty() && !inside(m.image)))
                     LOG_ERROR("[content] %s/model '%s': file = \"models/x.glb\" and osm = \"data/actors/....osm\" are required",
@@ -377,6 +390,10 @@ namespace
                     u.model.playerColor = lua_toboolean(L, -1) != 0;
                     lua_pop(L, 1);
                     u.model.directFrames = FieldString(L, mt, "frames") == "direct";
+                    lua_getfield(L, mt, "rotate");
+                    if (lua_isnumber(L, -1))
+                        u.model.rotate = lua_tonumber(L, -1);
+                    lua_pop(L, 1);
                     lua_getfield(L, mt, "children");
                     u.model.keepChildren = lua_toboolean(L, -1) != 0;
                     lua_pop(L, 1);
@@ -388,7 +405,65 @@ namespace
                     if (lua_isnumber(L, -1))
                         u.model.maxTexture = static_cast<unsigned>(lua_tointeger(L, -1));
                     lua_pop(L, 1);
+                    const std::pair<const char*, bool*> flags[] = { { "guess_clips", &u.model.guessClips },
+                                                                    { "in_place", &u.model.inPlace },
+                                                                    { "fall_death", &u.model.fallDeath } };
+                    for (const auto& f : flags)
+                    {
+                        lua_getfield(L, mt, f.first);
+                        if (lua_isboolean(L, -1))
+                            *f.second = lua_toboolean(L, -1) != 0;
+                        lua_pop(L, 1);
+                    }
+                    // clips = { walk = "Running", idle = "Standing" }
+                    lua_getfield(L, mt, "clips");
+                    if (lua_istable(L, -1))
+                    {
+                        for (lua_pushnil(L); lua_next(L, -2);)
+                        {
+                            if (lua_type(L, -2) == LUA_TSTRING && lua_type(L, -1) == LUA_TSTRING)
+                                u.model.clips.push_back({ lua_tostring(L, -2), lua_tostring(L, -1) });
+                            else
+                                LOG_ERROR("[content] %s: model.clips: use role = \"animation name\" (strings)", who.c_str());
+                            lua_pop(L, 1);
+                        }
+                        std::sort(u.model.clips.begin(), u.model.clips.end());
+                    }
+                    lua_pop(L, 1);
+                    // animations = { walk = "models/walk.glb", attack = { file = "models/hit.glb", clip = "Slash" } }
+                    lua_getfield(L, mt, "animations");
+                    if (lua_istable(L, -1))
+                    {
+                        for (lua_pushnil(L); lua_next(L, -2);)
+                        {
+                            UnitModel::ExtraFile ex;
+                            if (lua_type(L, -2) == LUA_TSTRING)
+                                ex.clip = lua_tostring(L, -2);
+                            if (lua_type(L, -1) == LUA_TSTRING)
+                                ex.file = lua_tostring(L, -1);
+                            else if (lua_istable(L, -1))
+                            {
+                                ex.file = FieldString(L, lua_gettop(L), "file");
+                                ex.animation = FieldString(L, lua_gettop(L), "clip");
+                            }
+                            if (ex.clip.empty() || ex.file.empty())
+                                LOG_ERROR("[content] %s: model.animations: use name = \"models/file.glb\" or name = { file = \"...\", clip = \"...\" }", who.c_str());
+                            else
+                                u.model.animations.push_back(std::move(ex));
+                            lua_pop(L, 1);
+                        }
+                        std::sort(u.model.animations.begin(), u.model.animations.end(),
+                                  [](const UnitModel::ExtraFile& a, const UnitModel::ExtraFile& b) { return a.clip < b.clip; });
+                    }
+                    lua_pop(L, 1);
                     auto inside = [](const std::string& q) { return q.find("..") == std::string::npos && q.find(':') == std::string::npos; };
+                    for (const UnitModel::ExtraFile& ex : u.model.animations)
+                        if (!inside(ex.file))
+                        {
+                            LOG_ERROR("[content] %s: model.animations: path inside the mod is required (no '..' and no ':'): %s", who.c_str(), ex.file.c_str());
+                            u.model.animations.clear();
+                            break;
+                        }
                     if (u.model.file.empty() || !inside(u.model.file) || !inside(u.model.image))
                     {
                         LOG_ERROR("[content] %s: model = { file = \"models/x.glb\" } is required (path inside the mod)", who.c_str());
@@ -769,6 +844,7 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
         bool any = false;
         std::set<std::string> made; // что мод дал сам — остальное семейство прячем
         std::vector<std::string> animParts; // "anim"/"anim2": анимированные части — делаем .oss, а не .osm
+        ModelConvert::SetYaw(m.rotate);     // rotate действует на все части модели: иначе дом и его лопасти смотрели бы в разные стороны
         for (const std::string& part : ModelConvert::GlbParts(glb))
         {
             if (part == "anim" || part == "anim2")
@@ -802,6 +878,7 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
             LOG_INFO("[content] model %s%s -> %s: %d vertices, %d triangles, %d mesh(es)", who.c_str(),
                      part.empty() ? "" : (" [" + part + "]").c_str(), out.c_str(), st.verts, st.tris, st.meshes);
         }
+        ModelConvert::SetYaw(0);
         // ---- анимированные части: <здание>anim / <здание>anim2 ----
         // Отдельный объект игры со своим .oss (кости) и .aaf с клипом idle в цикле; скрипт building.inc цепляет его
         // к зданию по имени (GetGameObjectMyLODActorName + 'anim'). Если у здания в игре уже есть такой объект,
@@ -819,8 +896,10 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
             ModelConvert::SkelStats sst;
             ModelConvert::Atlas animAtlas;
             ModelConvert::SetDirectFrames(m.directFrames);
+            ModelConvert::SetYaw(m.rotate);
             bool convertedOk = ModelConvert::GlbToOss(glb, part, &oss, &clips, &animAtlas, m.maxTexture, 1.0f, &sst, &notes, &aerr);
             ModelConvert::SetDirectFrames(false);
+            ModelConvert::SetYaw(0);
             if (!convertedOk)
             {
                 LOG_ERROR("[content] %s [%s]: %s", who.c_str(), part.c_str(), aerr.c_str());
@@ -1347,10 +1426,30 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
         std::vector<std::string> notes;
         ModelConvert::SkelStats sst;
         ModelConvert::Atlas atlas;
+        // Клипы персонажа: роли из content.lua, анимации из других .glb, угадывание, «на месте», падение при смерти.
+        ModelConvert::AnimOptions anim;
+        anim.roles = u.model.clips;
+        anim.guessRoles = u.model.guessClips;
+        anim.inPlace = u.model.inPlace;
+        anim.fallDeath = u.model.fallDeath;
+        for (const UnitModel::ExtraFile& ex : u.model.animations)
+        {
+            std::ifstream af(u.modDir / std::filesystem::path(std::u8string(ex.file.begin(), ex.file.end())), std::ios::binary);
+            std::ostringstream as;
+            as << af.rdbuf();
+            if (as.str().empty())
+            {
+                LOG_ERROR("[content] %s: animation file %s (animations.%s) not found", who.c_str(), ex.file.c_str(), ex.clip.c_str());
+                return false;
+            }
+            anim.extra.push_back({ ex.clip, as.str(), ex.animation, ex.file });
+        }
         ModelConvert::SetDirectFrames(u.model.directFrames);
+        ModelConvert::SetYaw(u.model.rotate);
         bool convertedOk = ModelConvert::GlbToOss(glb, "", &oss, &clips, &atlas, u.model.maxTexture ? u.model.maxTexture : 512,
-                                                  static_cast<float>(u.model.scale), &sst, &notes, &err);
+                                                  static_cast<float>(u.model.scale), &sst, &notes, &err, &anim);
         ModelConvert::SetDirectFrames(false);
+        ModelConvert::SetYaw(0);
         if (!convertedOk)
         {
             LOG_ERROR("[content] %s: %s", who.c_str(), err.c_str());
@@ -1358,6 +1457,8 @@ Content::Result Content::Generate(const std::vector<ModDir>& mods, const std::fu
         }
         for (const std::string& n : notes)
             LOG_WARN("[content] %s: %s", who.c_str(), n.c_str());
+        for (const std::string& i : anim.info) // что сделано с клипами (роли, снос, падение) — автору персонажа, в modloader.log
+            Console::Note("[content] %s: %s", who.c_str(), i.c_str());
 
         // Какие имена анимаций ждёт логика родителя: из его .aaf.
         std::string actorsLib = readBase(kActorsLib);

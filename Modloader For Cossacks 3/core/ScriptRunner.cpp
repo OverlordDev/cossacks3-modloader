@@ -6,10 +6,17 @@
 #include "Console.h"
 #include "Engine.h"
 #include "Events.h"
+#include "Game.h"
 #include "Overlay.h"
+#include "WndChain.h"
+
+#include "SafeRun.h"
+#include "Text.h"
 
 #include <mutex>
 #include <set>
+#include <map>
+#include <regex>
 #include <atomic>
 #include <unordered_map>
 
@@ -73,6 +80,202 @@ namespace
         return gate ? gate[GameApi::Off::NetGateMode] : 0;
     }
 
+
+    // ─── Диагностика ошибок компиляции ──────────────────────────────────────
+    //
+    // Движок на ошибку компиляции пишет только "Compile script error: <имя state>" — без строки и причины.
+    // Поэтому при неудаче мы сами: (1) печатаем имя state, SM и код с номерами строк, (2) копим то, что движок
+    // успел сказать за время вызова (OnEngineMessage), (3) ищем первую строку, на которой префикс кода
+    // перестаёт компилироваться (FindFailingLine). Пункт 3 — эвристика, в игре не проверена.
+    std::mutex g_statsMutex;
+    struct SmInfo { std::string label; int states = 0; };
+    std::map<uint8_t*, SmInfo> g_sms;       // SM, в которых мы заводили состояния
+    ScriptRunner::Stats g_stats;
+    std::string g_lastError;                // игровой поток
+    std::map<std::string, std::string> g_failedSummary; // текст кода -> сводка (повторный отказ не печатаем заново)
+
+    bool g_capturing = false; // игровой поток: копим сообщения движка
+    bool g_swallow = false;   // ...и не печатаем их (идёт поиск строки: десятки пробных компиляций)
+    std::vector<std::string> g_captured;
+
+    // Вложенные вызовы (скрипт -> событие -> Lua -> game.exec) не должны мешать буферам друг друга.
+    struct CaptureScope
+    {
+        std::vector<std::string> saved;
+        bool savedCapturing;
+        CaptureScope() : saved(std::move(g_captured)), savedCapturing(g_capturing)
+        {
+            g_captured.clear();
+            g_capturing = true;
+        }
+        std::vector<std::string> Take() { return std::move(g_captured); }
+        ~CaptureScope()
+        {
+            g_captured = std::move(saved);
+            g_capturing = savedCapturing;
+        }
+    };
+
+    uint8_t* g_kindSm[2] = {}; // последняя SM каждого вида (GUI, карта): сменилась — прежний кэш пропал вместе с ней
+
+    std::string SmLabel(uint8_t* sm)
+    {
+        const char* kind = sm == g_kindSm[1] ? "map" : sm == g_kindSm[0] || sm == Engine::GuiStateMachine() ? "gui" : "other";
+        char buf[48];
+        snprintf(buf, sizeof(buf), "%s SM @%p", kind, sm);
+        return buf;
+    }
+
+    // Учёт: в этой SM заведено ещё одно состояние.
+    void NoteStateCreated(uint8_t* sm)
+    {
+        std::lock_guard lock(g_statsMutex);
+        auto it = g_sms.find(sm);
+        if (it == g_sms.end())
+        {
+            it = g_sms.emplace(sm, SmInfo{ SmLabel(sm), 0 }).first;
+            g_stats.smSeen = static_cast<int>(g_sms.size());
+        }
+        it->second.states += 1;
+        g_stats.statesCreated += 1;
+    }
+
+    std::vector<std::string> SplitLines(const std::string& text)
+    {
+        std::vector<std::string> out;
+        for (size_t pos = 0; pos <= text.size();)
+        {
+            size_t end = text.find('\n', pos);
+            if (end == std::string::npos)
+                end = text.size();
+            out.push_back(text.substr(pos, end - pos));
+            pos = end + 1;
+        }
+        return out;
+    }
+
+    // Ищет первую строку, на которой код перестаёт компилироваться: компилирует префиксы кода в служебном
+    // состоянии ModLoader.Diag (по одному на SM, переиспользуется — удалить state у движка нельзя).
+    // Для линейного кода это строка с ошибкой; если ошибка внутри begin/end или if-блока, префикс упадёт на
+    // строке, открывающей блок. 0 — выяснить не удалось (причина в *why).
+    int FindFailingLine(uint8_t* sm, const std::vector<std::string>& lines, std::string* why)
+    {
+        constexpr size_t kMaxLines = 80;
+        if (lines.empty() || lines.size() > kMaxLines)
+        {
+            *why = "code is too long for the line search";
+            return 0;
+        }
+        auto addState = reinterpret_cast<GameApi::StateAddFn>(GameApi::Addr(GameApi::Va::StateMachineStateAdd));
+        auto addLine  = reinterpret_cast<GameApi::StateAddCodeLineFn>(GameApi::Addr(GameApi::Va::StateMachineStateAddCodeLine));
+
+        GameApi::DelphiString dname("ModLoader.Diag");
+        uint8_t* state = Engine::FindState(sm, "ModLoader.Diag");
+        if (!state)
+        {
+            addState(reinterpret_cast<int>(sm), dname.get());
+            state = Engine::FindState(sm, "ModLoader.Diag");
+        }
+        if (!state)
+        {
+            *why = "diagnostic state could not be created";
+            return 0;
+        }
+
+        auto clear = [&] {
+            uint8_t* list = Engine::StateCode(state);
+            while (Engine::ListCount(list) > 0)
+                Engine::ListDelete(list, 0);
+            Engine::StateReset(state);
+        };
+        auto compilePrefix = [&](size_t count) {
+            clear();
+            for (size_t i = 0; i < count; ++i)
+                addLine(reinterpret_cast<int>(sm), dname.get(), GameApi::DelphiString(lines[i]).get());
+            return Engine::StateCompileSafe(sm, state);
+        };
+
+        int found = 0;
+        struct Swallow // пробные компиляции пишут "Compile script error: ModLoader.Diag" — это шум
+        {
+            Swallow() { g_swallow = true; }
+            ~Swallow() { g_swallow = false; }
+        } swallow;
+        if (compilePrefix(lines.size()))
+            *why = "the code compiles in the diagnostic state - the failure depends on the state it runs in";
+        else
+            for (size_t k = 1; k <= lines.size() && !found; ++k)
+                if (!compilePrefix(k))
+                    found = static_cast<int>(k);
+        clear();
+        return found;
+    }
+
+    // Пробные компиляции (FindFailingLine) — только когда они не могут задеть игру:
+    //  * state machine интерфейса (GUI), НЕ карты: ModLoader.Diag — лишнее состояние в машине, а состояния машины
+    //    партии у машин сетевой игры должны совпадать (в тесте рассинхронов это был бы чужой для чистой партии след);
+    //  * либо одиночная игра/меню, либо режим разработчика (dev.txt). В сети у обычного игрока мы только печатаем
+    //    код и сообщения движка.
+    // Сами пробы лишь компилируют (ничего не исполняют и не меняют переменные игры), GUI-машина у каждого компьютера
+    // своя и в lockstep не участвует — но в сети это не проверено, поэтому по умолчанию выключено.
+    bool ProbeAllowed(bool guiMachine)
+    {
+        return guiMachine && (Console::Dev() || Game::Mode() == Game::LanMode::Offline);
+    }
+
+    // Печатает отчёт и возвращает одну строку для сообщения об ошибке в Lua.
+    //   shown    — код как его написал автор (для вывода); compiled — то, что ушло в движок (после ML_ARG/ML_RET).
+    std::string ReportCompileFailure(uint8_t* sm, const std::string& stateName, const std::vector<std::string>& shown,
+                                     const std::vector<std::string>& compiled, const std::vector<std::string>& engine,
+                                     bool probeAllowed)
+    {
+        // Префикс "Pascal:" а не "ScriptRunner" — иначе строка уходит в служебный шум и не попадает в modloader.log.
+        LOG_ERROR("Pascal: script does not compile: state '%s' in %s", stateName.c_str(), SmLabel(sm).c_str());
+        std::string engineSays;
+        for (const std::string& m : engine)
+        {
+            LOG_ERROR("Pascal:   engine said: %s", Text::AnsiToUtf8(m.c_str()).c_str());
+            if (engineSays.empty())
+                engineSays = Text::AnsiToUtf8(m.c_str());
+        }
+        for (size_t i = 0; i < shown.size(); ++i)
+            LOG_ERROR("Pascal:   %3d| %s", static_cast<int>(i + 1), shown[i].c_str());
+
+        std::string why;
+        int line = 0;
+        if (probeAllowed)
+            line = FindFailingLine(sm, compiled, &why);
+        else
+            why = "not done: test compilations run only for the interface state machine in offline games or with dev.txt";
+        std::string summary = "state '" + stateName + "' does not compile";
+        if (line > 0)
+        {
+            LOG_ERROR("Pascal:   first line where the code stops compiling: %d (found by compiling prefixes; "
+                      "if it opens a begin/if block, look inside the block)", line);
+            summary += "; first failing line " + std::to_string(line) + ": " + shown[line - 1].substr(0, 100);
+        }
+        else if (!why.empty())
+            LOG_ERROR("Pascal:   line search: %s", why.c_str());
+
+        // Частая причина: функции стандартного Pascal, которых нет в диалекте игры.
+        static const std::regex missing(R"(\b(Pos|Copy|Delete|Length)\s*\()", std::regex::icase);
+        for (size_t i = 0; i < shown.size(); ++i)
+        {
+            std::smatch m;
+            if (std::regex_search(shown[i], m, missing))
+            {
+                LOG_ERROR("Pascal:   line %d uses %s(...) - the game's Pascal has no Pos/Copy/Delete/Length for strings: "
+                          "use StrPos(sub, s), SubStr(s, index, count), StrLength(s) (see data/scripts, tools/check_pascal.py)",
+                          static_cast<int>(i + 1), m[1].str().c_str());
+                summary += "; line " + std::to_string(i + 1) + " uses " + m[1].str() + "()";
+                break;
+            }
+        }
+        if (!engineSays.empty())
+            summary += "; engine: " + engineSays.substr(0, 120);
+        return summary;
+    }
+
     void Execute(const std::vector<std::string>& lines)
     {
         auto addState = reinterpret_cast<GameApi::StateAddFn>(GameApi::Addr(GameApi::Va::StateMachineStateAdd));
@@ -103,7 +306,8 @@ namespace
         // Вызовы идут только из главного потока игры — гонок за пул нет.
         constexpr int kPool = 8;
         static int next = 0;
-        GameApi::DelphiString name("ModLoader.Exec." + std::to_string(next));
+        const std::string stateName = "ModLoader.Exec." + std::to_string(next);
+        GameApi::DelphiString name(stateName);
         next = (next + 1) % kPool;
         uint8_t* reused = Engine::FindState(sm, name.get());
         if (!reused)
@@ -111,6 +315,7 @@ namespace
             // Первый круг: state ещё нет — создаём явно, иначе AddCodeLine сначала
             // ищет state и движок логирует ошибку "StateByName".
             addState(reinterpret_cast<int>(sm), name.get());
+            NoteStateCreated(sm);
         }
         else
         {
@@ -125,16 +330,29 @@ namespace
 
         uint8_t* state = nullptr;
         DWORD code = 0;
-        if (!ExecuteStateRaw(sm, name.get(), &state, &code))
+        CaptureScope capture;
+        bool ok = ExecuteStateRaw(sm, name.get(), &state, &code);
+        std::vector<std::string> engine = capture.Take();
+        if (!ok)
         {
             if (code)
+            {
                 LOG_ERROR("ScriptRunner: exception 0x%08lX while executing script", code);
+                std::lock_guard lock(g_statsMutex);
+                g_stats.exceptions += 1;
+            }
             else
                 LOG_ERROR("ScriptRunner: state not found after adding code");
             return;
         }
         if (state && state[GameApi::Off::StateHasErrors])
-            LOG_ERROR("ScriptRunner: compile error (see [engine] messages above)");
+        {
+            {
+                std::lock_guard lock(g_statsMutex);
+                g_stats.compileFailures += 1;
+            }
+            ReportCompileFailure(sm, stateName, lines, lines, engine, ProbeAllowed(true));
+        }
     }
 
     void Pump()
@@ -150,33 +368,59 @@ namespace
         if (batch.empty())
             return;
 
-        g_running = true;
+        // Флаг сбрасывается деструктором, а исключение задания ловится на месте: иначе одно упавшее задание
+        // оставляло g_running = true, и Pump больше никогда ничего не исполнял (очередь молча копилась).
+        struct Running
+        {
+            Running() { g_running = true; }
+            ~Running() { g_running = false; }
+        } running;
         for (const auto& job : batch)
         {
-            if (job.fn)
-                job.fn();
-            else
-                Execute(job.lines);
+            std::string why;
+            if (!RunGuarded([&] {
+                    if (job.fn)
+                        job.fn();
+                    else
+                        Execute(job.lines);
+                }, &why))
+                LOG_ERROR("ScriptRunner: a queued job threw an exception (%s) — skipped, the queue goes on", why.c_str());
         }
-        g_running = false;
     }
 
     // Код исполняется в главном VCL-потоке игры (там же работают скрипты): подменяем оконную процедуру
     // главного окна и будим её своим сообщением. Сообщения обрабатываются и когда игра в фоне и не рисует кадры.
     HWND g_wnd = nullptr;
-    WNDPROC g_origProc = nullptr;
-    bool g_unicode = false;
     UINT g_pumpMsg = 0;
+
+    LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
+    // Цепочка окна (WndChain.h): на одном окне с нами сидит Overlay, и в каком порядке — решает, кто раньше
+    // увидел окно. Своей «следующей» процедуры у нас нет в одной переменной — она хранится на каждое окно.
+    WndChain::Hook g_chain(WndProc);
+    std::atomic<bool> g_loopLogged = false;
 
     LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         Hooks::InFlight inFlight;
+        if (g_chain.Probe(msg, lp))
+            return 1; // зонд Attach: «наша процедура ещё в цепочке?»
+        WndChain::Reentry depth(g_chain, wnd, msg, wp, lp);
+        if (depth.TooDeep())
+        {
+            // Чужая процедура замкнула цепочку на нас: рвём рекурсию, иначе до переполнения стека недалеко,
+            // и вешаемся прямо на процедуру, что стояла на окне до нас (иначе игра перестала бы получать ввод).
+            const bool relinked = g_chain.Repair(wnd);
+            if (!g_loopLogged.exchange(true))
+                LOG_ERROR("ScriptRunner: the window procedure chain of %p loops back to itself — recursion cut%s", wnd,
+                          relinked ? ", re-linked to the procedure the window had before us" : ", could not be re-linked");
+            return WndChain::Fallback(wnd, msg, wp, lp);
+        }
         if (msg == g_pumpMsg)
         {
             Pump();
             return 0;
         }
-        return g_unicode ? CallWindowProcW(g_origProc, wnd, msg, wp, lp) : CallWindowProcA(g_origProc, wnd, msg, wp, lp);
+        return g_chain.Next(wnd, msg, wp, lp);
     }
 
     BOOL CALLBACK FindGameWindow(HWND wnd, LPARAM out)
@@ -200,33 +444,21 @@ void ScriptRunner::Install()
 
 namespace
 {
-    WNDPROC CurrentProc(HWND wnd, bool unicode)
-    {
-        return reinterpret_cast<WNDPROC>(unicode ? GetWindowLongW(wnd, GWL_WNDPROC) : GetWindowLongA(wnd, GWL_WNDPROC));
-    }
-
     void Detach()
     {
         if (!g_wnd)
             return;
-        if (CurrentProc(g_wnd, g_unicode) == WndProc) // поверх нас никто не встал — снимаем аккуратно
-        {
-            if (g_unicode)
-                SetWindowLongW(g_wnd, GWL_WNDPROC, reinterpret_cast<LONG>(g_origProc));
-            else
-                SetWindowLongA(g_wnd, GWL_WNDPROC, reinterpret_cast<LONG>(g_origProc));
-        }
+        // Снимется, только если мы сверху; иначе процедура остаётся в цепочке и пересылает сообщения дальше
+        // (чужую не трогаем) — снять получится в Release, когда та отпустит.
+        g_chain.Detach(g_wnd);
         g_wnd = nullptr;
-        g_origProc = nullptr;
     }
 
     void Attach(HWND wnd)
     {
-        g_unicode = IsWindowUnicode(wnd) != FALSE;
+        if (g_chain.Attach(wnd) == WndChain::Result::Failed)
+            return;
         g_scriptThread = GetWindowThreadProcessId(wnd, nullptr);
-        g_origProc = reinterpret_cast<WNDPROC>(g_unicode
-            ? SetWindowLongW(wnd, GWL_WNDPROC, reinterpret_cast<LONG>(WndProc))
-            : SetWindowLongA(wnd, GWL_WNDPROC, reinterpret_cast<LONG>(WndProc)));
         g_wnd = wnd;
         LOG_INFO("ScriptRunner: attached to game window %p, script thread = %lu", wnd, g_scriptThread.load());
 
@@ -238,8 +470,11 @@ namespace
 
 // Окно игры может смениться: при автозагрузке мы стартуем раньше игры и поначалу видим только
 // служебные окна, а настоящее окно рендера появляется позже. Поэтому на каждом такте сверяемся
-// с тем, в котором игра рисует, и перевешиваемся, если это другое окно или игра поставила свою
-// оконную процедуру поверх нашей.
+// с тем, в котором игра рисует, и перевешиваемся, если это другое окно или игра выбросила нашу процедуру.
+//
+// Чужая процедура сверху — не повод перевешиваться: Overlay (а за ним Steam и NVIDIA) встаёт поверх нас,
+// и переставиться «поверх них» значило бы замкнуть цепочку на нас самих (игра так падала на старте, стек
+// кончался на первом же сообщении окна). Перевешиваемся, только если сообщения до нас уже не доходят.
 void ScriptRunner::Update()
 {
     HWND want = Overlay::RenderWindow();
@@ -250,12 +485,11 @@ void ScriptRunner::Update()
 
     if (g_wnd == want)
     {
-        if (CurrentProc(g_wnd, g_unicode) == WndProc)
-            return; // всё на месте
-        LOG_WARN("ScriptRunner: the game replaced the window procedure — reattaching");
-        g_wnd = nullptr;
+        if (g_chain.Attach(want) == WndChain::Result::Hooked)
+            LOG_WARN("ScriptRunner: the game replaced the window procedure — hooked again");
+        return;
     }
-    else if (g_wnd)
+    if (g_wnd)
     {
         LOG_INFO("ScriptRunner: game window changed %p -> %p", g_wnd, want);
         Detach();
@@ -266,6 +500,12 @@ void ScriptRunner::Update()
 void ScriptRunner::Uninstall()
 {
     Detach();
+    g_chain.Release();
+}
+
+bool ScriptRunner::ReleaseWindow()
+{
+    return g_chain.Release();
 }
 
 DWORD ScriptRunner::GameThreadId()
@@ -300,28 +540,62 @@ namespace
         return s;
     }
 
-    // Код -> имя закэшированного state в GUI state machine (живёт, пока жива эта state machine).
-    std::unordered_map<std::string, std::string> g_callCache;
-    uint8_t* g_callCacheSm = nullptr;
+    // Код -> имя закэшированного state. Свой кэш у каждой state machine; живёт, пока жива эта SM.
+    std::map<uint8_t*, std::unordered_map<std::string, std::string>> g_callCaches;
     int g_callCounter = 0;
+
+    int CachedTotal()
+    {
+        int n = 0;
+        for (const auto& [sm, cache] : g_callCaches)
+            n += static_cast<int>(cache.size());
+        return n;
+    }
 }
 
 bool ScriptRunner::Call(const std::string& code, const std::string& arg, std::string* result,
                         bool* createdState)
 {
+    return CallIn(SmKind::Gui, code, arg, result, createdState);
+}
+
+bool ScriptRunner::CallIn(SmKind kind, const std::string& code, const std::string& arg, std::string* result,
+                          bool* createdState)
+{
     if (createdState)
         *createdState = false;
-    CrashHandler::Scope scope("скрипт игры: " + code.substr(0, 160) + (code.size() > 160 ? "..." : "") +
-                              (arg.empty() ? "" : "  [ML_ARG=" + arg.substr(0, 80) + "]"));
-    uint8_t* sm = Engine::GuiStateMachine();
+    CrashHandler::Scope scope(std::string(kind == SmKind::Map ? "скрипт игры (карта): " : "скрипт игры: ") + code.substr(0, 160) +
+                              (code.size() > 160 ? "..." : "") + (arg.empty() ? "" : "  [ML_ARG=" + arg.substr(0, 80) + "]"));
+    uint8_t* sm = kind == SmKind::Map ? Engine::MapStateMachine() : Engine::GuiStateMachine();
+    if (kind == SmKind::Map && !Engine::StateMachineAlive(sm))
+        sm = nullptr;
     if (!sm)
-        return false;
-    if (sm != g_callCacheSm) // GUI перезагрузился — старые state пропали
     {
-        g_callCache.clear();
-        g_callCacheSm = sm;
+        g_lastError = kind == SmKind::Map ? "map state machine is not available (no active game?)"
+                                          : "GUI state machine is not available";
+        return false;
+    }
+    uint8_t*& last = g_kindSm[static_cast<int>(kind)];
+    if (sm != last) // интерфейс перезагрузился или партия сменилась — старые state пропали вместе со своей SM
+    {
+        if (last)
+        {
+            LOG_INFO("ScriptRunner: state machine changed (%s -> %s), %d cached call states dropped",
+                     SmLabel(last).c_str(), SmLabel(sm).c_str(),
+                     static_cast<int>(g_callCaches[last].size()));
+            g_callCaches.erase(last);
+        }
+        last = sm;
+        std::lock_guard lock(g_statsMutex);
+        g_stats.smResets += 1;
+        g_stats.cachedStates = CachedTotal();
+    }
+    {
+        std::lock_guard lock(g_statsMutex);
+        g_stats.calls += 1;
     }
 
+    auto& g_callCache = g_callCaches[sm];
     auto it = g_callCache.find(code);
     if (it == g_callCache.end() || !Engine::FindState(sm, it->second))
     {
@@ -332,7 +606,8 @@ bool ScriptRunner::Call(const std::string& code, const std::string& arg, std::st
             *createdState = true;
         std::string name = "ModLoader.Call." + std::to_string(++g_callCounter);
         if (g_callCounter % 500 == 0)
-            LOG_WARN("ScriptRunner: %d cached script calls — pass changing values via arg, not in the code text", g_callCounter);
+            LOG_WARN("ScriptRunner: %d cached script calls in %d state machine(s) — pass changing values via arg, "
+                     "not in the code text", g_callCounter, GetStats().smSeen);
 
         std::string text = ReplaceAll(code, "ML_ARG", "DScriptGetgDbgString0");
         text = ReplaceAll(text, "ML_RET(", "DScriptSetgDbgString0('ML:ret:' + ");
@@ -348,6 +623,9 @@ bool ScriptRunner::Call(const std::string& code, const std::string& arg, std::st
             pos = end + 1;
         }
         it = g_callCache.insert_or_assign(code, name).first;
+        NoteStateCreated(sm);
+        std::lock_guard lock(g_statsMutex);
+        g_stats.cachedStates = CachedTotal();
     }
 
     Events::SetScriptArg(arg);
@@ -356,41 +634,81 @@ bool ScriptRunner::Call(const std::string& code, const std::string& arg, std::st
     GameApi::DelphiString dname(it->second);
     uint8_t* state = nullptr;
     DWORD exc = 0;
+    CaptureScope capture;
     bool ok = ExecuteStateRaw(sm, dname.get(), &state, &exc);
+    std::vector<std::string> engine = capture.Take();
 
     std::string value;
     bool returned = Events::EndCapture(&value);
     if (!ok)
     {
-        LOG_ERROR("ScriptRunner::Call: %s", exc ? "exception while executing script" : "state not found");
+        g_lastError = exc ? "exception while executing script" : "state not found";
+        LOG_ERROR("ScriptRunner::Call: %s", g_lastError.c_str());
+        std::lock_guard lock(g_statsMutex);
+        g_stats.exceptions += exc ? 1 : 0;
         return false;
     }
     if (state && state[GameApi::Off::StateHasErrors])
     {
-        // Движок пишет только имя состояния ("Compile script error: ModLoader.Call.N") — без строки и причины.
-        // Показываем сам код (один раз на текст) и частую причину: функции стандартного Pascal, которых нет
-        // в диалекте игры.
-        static std::set<std::string> reported;
-        if (reported.insert(code).second)
         {
-            LOG_ERROR("ScriptRunner::Call: %s does not compile. Code:", it->second.c_str());
-            int n = 0;
-            for (size_t pos = 0; pos <= code.size();)
-            {
-                size_t end = code.find('\n', pos);
-                if (end == std::string::npos)
-                    end = code.size();
-                LOG_ERROR("  %3d| %s", ++n, code.substr(pos, end - pos).c_str());
-                pos = end + 1;
-            }
-            LOG_ERROR("  hint: the game's Pascal has no Pos/Copy/Delete/Length for strings — use StrPos(sub, s), "
-                      "SubStr(s, index, count), StrLength(s) (see scripts in data/scripts, tools/check_pascal.py)");
+            std::lock_guard lock(g_statsMutex);
+            g_stats.compileFailures += 1;
         }
+        // Один подробный отчёт на текст кода; повторы только считаются.
+        const std::string failKey = (kind == SmKind::Map ? "map\n" : "gui\n") + code;
+        auto seen = g_failedSummary.find(failKey);
+        if (seen == g_failedSummary.end())
+        {
+            std::string text = ReplaceAll(ReplaceAll(code, "ML_ARG", "DScriptGetgDbgString0"),
+                                          "ML_RET(", "DScriptSetgDbgString0('ML:ret:' + ");
+            std::string summary = ReportCompileFailure(sm, it->second, SplitLines(code), SplitLines(text), engine,
+                                                       ProbeAllowed(kind == SmKind::Gui));
+            seen = g_failedSummary.emplace(failKey, summary).first;
+            std::lock_guard lock(g_statsMutex);
+            g_stats.failedTexts += 1;
+        }
+        g_lastError = seen->second;
         return false;
     }
+    g_lastError.clear();
     if (result)
         *result = returned ? value : std::string();
     return true;
+}
+
+const std::string& ScriptRunner::LastError()
+{
+    return g_lastError;
+}
+
+bool ScriptRunner::OnEngineMessage(const char* msg, bool isError)
+{
+    if (!msg || GetCurrentThreadId() != g_scriptThread)
+        return false;
+    if (g_swallow)
+        return true;
+    if (isError && g_capturing && g_captured.size() < 16)
+        g_captured.emplace_back(msg);
+    return false;
+}
+
+ScriptRunner::Stats ScriptRunner::GetStats()
+{
+    std::lock_guard lock(g_statsMutex);
+    return g_stats;
+}
+
+void ScriptRunner::PrintStats()
+{
+    std::lock_guard lock(g_statsMutex);
+    Console::Print("script states: %d created in %d state machine(s) (%d resets), %d cached Call states",
+                   g_stats.statesCreated, g_stats.smSeen, g_stats.smResets, g_stats.cachedStates);
+    for (const auto& [sm, info] : g_sms)
+        Console::Print("  %s: %d states", info.label.c_str(), info.states);
+    Console::Print("script calls: %d, compile failures: %d (%d distinct texts), exceptions: %d",
+                   g_stats.calls, g_stats.compileFailures, g_stats.failedTexts, g_stats.exceptions);
+    for (const auto& [code, summary] : g_failedSummary)
+        Console::Print("  failed: %s", summary.c_str());
 }
 
 void ScriptRunner::Queue(std::vector<std::string> lines)

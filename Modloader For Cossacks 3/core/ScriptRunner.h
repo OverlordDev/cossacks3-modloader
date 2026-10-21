@@ -9,6 +9,9 @@ namespace ScriptRunner
     void Install();
     void Update();    // из цикла модлоадера: цепляется к главному окну игры, когда оно появится
     void Uninstall(); // до выгрузки DLL: возвращает оконную процедуру
+    // Снять нашу процедуру там, где её уже можно снять (поверх мог стоять Overlay или чужая). true — в цепочке
+    // окна нас больше нет, DLL можно выгружать. Зовётся, пока не стало true.
+    bool ReleaseWindow();
     DWORD GameThreadId(); // главный поток игры (0, пока окно не найдено)
 
     // Каждая строка — одна строка скрипта, как в .inc-файлах игры.
@@ -29,4 +32,36 @@ namespace ScriptRunner
     // видно, какой мод клеит значения в код вместо передачи их аргументом.
     bool Call(const std::string& code, const std::string& arg, std::string* result,
               bool* createdState = nullptr);
+
+    // То же в выбранной state machine: интерфейс (GUI, как Call) или партия (карта). Код компилируется и
+    // кэшируется отдельно для каждой SM; имена состояний общие ("ModLoader.Call.N", номер сквозной).
+    // Карта: false, если партии нет (LastError скажет "not available"). План Б для приказов (CPP_FIX_REPORT.md §3):
+    // в игре НЕ проверено, поэтому пользуются им только по явной просьбе (game.execIn).
+    enum class SmKind { Gui, Map };
+    bool CallIn(SmKind kind, const std::string& code, const std::string& arg, std::string* result,
+                bool* createdState = nullptr);
+
+    // Причина последней неудачи Call (одна строка: state, строка кода, сообщения движка). Пусто, если
+    // последний Call удался. Только из главного потока игры (там же, где Call) — для сообщения об ошибке в Lua.
+    const std::string& LastError();
+
+    // Хук журнала движка (mods/ScriptLog): сообщения, пришедшие во время Call/исполнения, копятся для
+    // отчёта об ошибке компиляции. true — сообщение поглощено (идёт диагностика, печатать его не надо).
+    bool OnEngineMessage(const char* msg, bool isError);
+
+    // Метрики состояний, заведённых Call/Queue: сколько state machine (SM) задействовано, сколько
+    // состояний в кэше, сколько вызовов не скомпилировалось. Безопасно из любого потока.
+    struct Stats
+    {
+        int smSeen = 0;          // разных SM, в которых заводились состояния (за всё время)
+        int smResets = 0;        // сколько раз SM сменилась и кэш пришлось сбросить
+        int cachedStates = 0;    // состояний ModLoader.Call.* в кэше сейчас
+        int statesCreated = 0;   // состояний заведено за всё время
+        int calls = 0;           // вызовов Call
+        int compileFailures = 0; // вызовов, у которых код не скомпилировался
+        int failedTexts = 0;     // разных текстов кода, которые не компилируются
+        int exceptions = 0;      // исключений SEH внутри скрипта
+    };
+    Stats GetStats();
+    void PrintStats(); // в консоль (.scripts)
 }

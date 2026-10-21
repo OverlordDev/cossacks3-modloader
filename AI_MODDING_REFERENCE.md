@@ -15,7 +15,9 @@ Pascal игры (переменные и типы: `GAME_STATE.md`).
 3. **На client нет `game.exec`.** Поэтому на клиенте НЕ работают: `state.set`, `units.info/selected/orders`,
    `buildings.*`, `balance.*` (кроме чтения через `state`), `player():add`, `world{...}`.
    На клиенте работают: `state.get/read`, `objects.*`, `game.eval*`, `native.Get*/Is*...`, `ui`, `web`, `input`, `gfx`.
-   Страница CEF (`game.api` в JS) может всё — через неё клиентский HUD получает данные зданий.
+   Страница CEF (`game.api` в JS) видит только фиксированный список функций (чтение состояния, камера, сохранения,
+   профиль — см. §4.13): клиентский HUD получает через него данные зданий, а всё, что меняет мир, делается через
+   `ui.rpc` (метод в Lua мода) — иначе со страницы обходилась бы дисциплина lockstep.
 4. **Мультиплеер.** Всё, что меняет мир (статы, юнитов, логику, отмену приказов), — в `shared` и
    одинаково на всех машинах, иначе рассинхрон. Ресурсы и решения хоста — в `server`.
    Клиент просит хоста через `net.send`, хост отвечает `net.broadcast`.
@@ -111,6 +113,8 @@ log.info(...)  log.warn(...)  log.error(...)   -- в консоль и modloader
 local u = require("utils")                      -- модуль из manifest.files (без .lua)
 mod.id  mod.name  mod.version  mod.side         -- "client" | "server"
 mod.files("web/img")                            --> { "a.png", ... } имена файлов в папке мода
+mod.read("locale/ru.json")                      --> текст файла (сырые байты) или nil, "причина"; только внутри папки мода, до 1 МБ,
+                                                --  без "..", дисков, абсолютных путей и обхода через symlink/junction
 show(value, depth)                              --> текст таблицы (для консоли и логов)
 ```
 
@@ -133,6 +137,7 @@ events.hook("ShowHud", atEnd)   -- создать событие gui.ShowHud в 
 | `unit.death` | handle, basename | юнит погиб | — |
 | `unit.destroy` | handle, basename | юнит исчез с карты | — |
 | `building.spawn` / `building.death` / `building.destroy` | handle, basename | то же для зданий | — |
+| `unit.damage.guard` | attacker, target, damage | ДО удара (начало `_misc_DoDamage`); `true` (именно boolean) отменяет удар, обычный `unit.damage` для него не приходит. Подписчиков нет, пока мод не попросит (`diplomacy.guard{ damage = "block" }`); решение должно быть одинаковым на всех машинах (shared). В игре не проверено |
 | `unit.damage` | attacker, target, damage | любой урон (ближний, выстрел, взрыв, площадь); attacker может быть 0 | — |
 | `unit.order` | handle, type, target, x, z | любой приказ любому юниту (игрок, ИИ, сеть). type — строка ниже | `return true` (в сети только в shared) |
 | `player.order` | order | игрок этого компьютера отдал приказ мышью | `return true` |
@@ -157,6 +162,8 @@ game.evalInt("gMap.gamestage")        --> integer
 game.evalFloat("gProfile.sndmaster")  --> number
 game.evalBool("gbool_peacemode")      --> boolean
 game.exec(code, arg)                  --> строка из ML_RET(...) или "" ; ML_ARG в коде = arg (строка). server/shared
+game.execIn("map", code, arg)         -- как game.exec, но в игровой state machine партии ("gui" — как exec). server/shared.
+                                      -- ЭКСПЕРИМЕНТ, в игре не проверено; нет партии — ошибка
 game.run(code)                        -- асинхронно, без результата. server/shared
 game.command("res all 5000")          -- команда чата игры. server/shared
 game.mode()                           --> "offline" | "host" | "client"
@@ -166,6 +173,11 @@ game.playerIndexOf(from)              --> индекс игрока по отп�
 game.side                             --> "client" | "server"
 game.readFile("data/gen/x.tga")      --> байты файла из папки игры (только чтение, путь внутри папки) или nil
 ```
+
+`orders.useMapSm = true` (api/38_orders.lua) отправляет приказы через `game.execIn("map", ...)`; при ошибке компиляции
+или отсутствии партии приказ уходит прежним путём, `orders.mapStats()` показывает счётчики. По умолчанию выключено.
+Если в `modloader.log` пишется "Pascal: script does not compile: state 'ModLoader.Call.N'", там же будут код с номерами
+строк, первая строка, на которой код перестаёт компилироваться, и сообщения движка; сводка по состояниям — `.scripts` в dev-консоли.
 
 Pascal в `game.exec`: переменные объявляются по месту (`var h : Integer = 5;`), результат —
 `ML_RET(IntToStr(x))`, строки в одинарных кавычках. Объект по хендлу: `TObj(_unit_GetTObj(h)).hp`.
@@ -348,19 +360,60 @@ web.passthrough(true)       -- режим HUD: прозрачное (alpha < 16)
 **JS в странице** (объект `window.game` появляется после загрузки — ждать его):
 
 ```js
-const v = await game.api('buildings.info', handle);   // любая функция api: 'модуль.функция', аргументы — как в Lua
-await game.api('state.set', 'gProfile.sndmaster', 0.5);
+const v = await game.api('buildings.info', handle);   // функция из белого списка, аргументы — JSON (как в Lua)
+const cam = await game.api('camera.pos');
 await game.tag('EventMainMenu', 104);                  // нажать родную кнопку (состояние, тэг)
 await game.exec('ShowSettings');                       // запустить состояние интерфейса
-const r = JSON.parse(await game.lua('1 + 1'));        // код Lua: выражение или оператор, ответ — JSON-строка
 game.log('text');   game.close();   await game.files('img');
 ```
 
-Ошибка в `game.api` — исключение (Promise reject) с текстом ошибки Lua.
-Код страницы (`game.api`, `game.lua`) выполняется в окружении консоли модлоадера (сторона server),
-а не в окружении мода: глобальные переменные и функции мода со страницы не видны. Мод и страница
-обмениваются данными через api-функции, `web.eval(...)` (Lua → страница) и глобальные таблицы игры.
-`game.lua` доступен только локальным страницам (из папки мода).
+Ошибка в `game.api` — исключение (Promise reject) с текстом ошибки Lua или отказа.
+
+**Что страница может и чего не может.** Страница — недоверенный код (HTML мода, текст из сети), поэтому
+произвольного Lua у неё нет: `game.lua(код)` отвечает отказом. Это сделано намеренно — через такую дырку
+текст на странице (чат, описание мода) превращался бы в код с правами консоли.
+
+| страница | `game.api` | `game.lua` | `game.tag/exec/files`, `ui.rpc` |
+|---|---|---|---|
+| всё вне `modloader/builtin`, `modloader/web`, `modloader/mods` (сайт, iframe с чужого адреса, файл из Загрузок) | нет | нет | нет (только `log/close/keyboard`) |
+| страница мода (`modloader/mods/<id>/web`) | только список ниже | нет | да |
+| встроенная (`modloader/builtin`, `modloader/web`) | список + `saves.delete` + `hub.*` | только в режиме разработчика | да |
+| встроенная + режим разработчика (`dev.txt`) | любая функция api | да (консоль инспектора) | да |
+
+Список для страниц модов (`kPageApi` в `core/WebUi.cpp`): `profile.get/all/set/save`, `options.get/set`,
+`saves.list/load`, `saves.replays.list/load`, `players.list/me/resources`, `map.info/settings`,
+`buildings.list/selected/info/canPlace`, `camera.pos/gamePos/target/position/moveTo/stop/follow/followed/limits/getLimits/height`,
+`world.cursor/pos`, `minimap.isVisible/textureSize/pos/zoom/getZoom/frustum/count`, `state.get/read/list/type`,
+`bridge.post`. Всё остальное (в том числе `state.set`, `buildings.produce`, `orders.*`, `world.spawn`, `game.*`,
+`native.*`) со страницы не вызывается: нужную логику мод регистрирует как метод `ui.rpc` в своём Lua
+(`ui.rpc.handle("имя", function(args) ... end)`, на странице `await game.rpc("имя", args)`), где он сам решает,
+что делать на клиенте, а что отправить серверу через `net.send`. Отказ пишется в `modloader.log` один раз на вызов.
+Код `game.api` выполняется в окружении консоли модлоадера (сторона server), а не в окружении мода: глобальные
+переменные и функции мода со страницы не видны.
+
+**ui.rpc — обмен страницы и Lua мода** (`api/83_uirpc.lua`, client). По проводу ходят только имя и JSON-данные,
+никакой код не исполняется; страница вызывает то, что мод сам зарегистрировал:
+
+```lua
+-- client.lua
+ui.rpc.handle("my_mod.getInfo", function(args) return { hp = 5, id = args.id } end)   -- метод (страница ждёт ответ)
+ui.rpc.on("my_mod.buy", function(data) net.send("my_mod.buy", data) end)             -- событие от страницы
+ui.rpc.emit("my_mod.update", { gold = 10 })                                          -- событие странице (false — страницы нет)
+ui.rpc.call("my_mod.pageMethod", { x = 1 }, function(ok, result) end)                -- метод страницы, ответ в колбэк
+local rpc = ui.rpc.bind("my_mod")                                                    -- то же, к именам добавляется "my_mod."
+```
+
+```js
+const info = await game.rpc('my_mod.getInfo', { id: 5 });   // ошибка метода = исключение
+game.emit('my_mod.buy', { unit: 'musketeer' });             // без ответа
+game.on('my_mod.update', (data) => { /* ... */ });          // события из ui.rpc.emit
+game.expose('my_mod.pageMethod', async (args) => result);   // метод, который зовёт ui.rpc.call
+```
+
+Имена — буквы, цифры, `_ . : -`, до 64 знаков; называйте `<id мода>.<метод>`. Сообщение — до 256 КБ. Метод выполняется
+синхронно в главном потоке игры. События Lua → страница, посланные до загрузки страницы или до `game.on`, теряются:
+страница сообщает о готовности сама (`game.emit('my_mod.ready')`). Всё, что меняет мир, всё равно идёт через `net.send`
+на сервер — `ui.rpc` не обход lockstep. Страницы не из `file://` `ui.rpc` не получают.
 
 ### 4.14. ui — родной интерфейс игры (client)
 
@@ -450,7 +503,8 @@ camera.height(x, z)                       -- высота над точкой
 camera.trackClear()                       -- стереть треки
 local i = camera.trackAdd()
 camera.trackPoint("name", tx,ty,tz, ex,ey,ez)
-camera.trackPlay(i)
+camera.trackPlay(i)                      -- ОСТОРОЖНО: после него камера не возвращается сама
+camera.reset()                            -- вернуть камеру: слежение/треки сняты, режим RTS
 ```
 Вне партии нативы падают — проверяй `game.isInGame()`.
 
@@ -826,6 +880,127 @@ scheduler.after(5, function()
 end)
 ```
 
+### 4.57. Системные модули: components, objects.on, world.transaction, abilities.v2 (api/78–82)
+
+Ничего из этого не проверено в игре — только на подставном движке (`tools/api_test/core_api_test.lua`).
+Нужен C++ (не сделан): сетевая команда/журнал для abilities и транзакций, сохранение в сейв без savedata мода.
+
+**ID объекта** (`78_objid`): `objects.id(h)` → `"o12"` | nil, `objects.byId(id)`, `objects.forget(h)`. Хендл движка
+переиспользуется, ID — нет: компоненты и подписки привязаны к ID. ID раздаётся по `unit.spawn`/`building.spawn`
+(одинаковый порядок у всех машин), снимается по `*.destroy`, всё сбрасывается на `game.end`/`game.menu`.
+
+**components** (`79_components`): компоненты на Lua, память игры не трогают.
+
+```lua
+components.register("veteran", { schema = { kills = "integer", level = "integer" },
+    defaults = { kills = 0, level = 1 }, version = 1, side = "shared", owner = "my_mod" })
+components.add(unit, "veteran", { kills = 2 })        -- true | nil,"dead_object"|"exists"
+local v = components.get(unit, "veteran")             -- ТОЛЬКО ЧТЕНИЕ (v.kills = 1 — ошибка)
+components.set(unit, "veteran", "kills", 3)           -- запись только через API
+components.query("veteran", { player = 0, fields = { level = 1 } })
+components.onChange("veteran", function(id, handle, data, info) end, { owner = "my_mod" })
+```
+
+Стороны: `shared` — меняет server/shared, входит в `components.hash()` и сейв; `server` — как shared, но вне hash;
+`client` — меняет любая сторона, вне hash и сейва. Клиент shared-компоненты только читает. Лимиты: 4096 байт на
+компонент, таблицы ≤ 4 уровней и ≤ 256 записей. Колбэки изолированы `pcall`, цепочка глубже 8 обрывается.
+Сейв: `components.save()` / `components.restore(blob [, resolve])` (миграции `migrate[v]`), положить blob в savedata мода.
+Ключ объекта между сейвами по умолчанию `TObj.id` — **в игре не проверено**, можно передать свой `keyFn`.
+Выгрузка мода: `components.unregisterOwner("my_mod")`.
+
+**objects.on** (`80_objects_on`): подписки вместо `objects.list()` каждый такт. Колбэк получает копию-snapshot
+`{id, handle, sid, kind, player, x, z, hp, state, born, alive}` и `ctx = {event, type, seq, tick}`, не ссылку на объект.
+
+```lua
+local sub = objects.onSpawn("peasant", function(snap, ctx) end)
+objects.onDeath({ kind = "unit", player = 1 }, fn, { owner = "my_mod", priority = 5, group = "wave", once = false })
+objects.onDestroy(fn)                          -- snap.alive == false, хендл уже недействителен
+objects.onMove(function(snap, old, new, ctx) end, { throttle = 0.25, distance = 0.5 })
+objects.onStateChange(function(snap, oldState, newState, ctx) end)
+objects.watch(unit, { "health", "position", "state" }, function(snap, changes, ctx) end, { interval = 0.25 })
+objects.off(sub); objects.offOwner("my_mod"); objects.offGroup("wave")
+```
+
+События — те же, что `unit.spawn/death/destroy`, `building.*` (из каталога событий), доставка по очереди (вложенные события не
+вклиниваются в колбэк, цепочка > 4096 обрывается), порядок: `priority` по убыванию, потом порядок подписки. Опрос
+`onMove`/`onStateChange`/`watch` — не больше `objects.onConfig.budget` (50) объектов за такт и только тех, что подошли под
+фильтр; видит объекты, появившиеся после подписки (`objects.track(h)` / `opts.scan = true` — для уже существующих).
+Наблюдатели (`watch`) снимаются при уничтожении объекта и на `game.end`; обычные подписки живут до `off/offOwner`.
+
+### 4.58. locale — строки модов из JSON (api/86, везде)
+
+```lua
+locale.loadMod(mod.id, { source = mod })        -- locale/<язык>.json; без mod.read: { strings = { ru = table } } / locale.loadText(id, "ru", jsonText)
+locale.get("UI.ATTACK.TITLE")                   -- короткий ключ: текущий мод (locale.use / bind), потом остальные по алфавиту
+locale.get("my_mod.UI.ATTACK.DAMAGE", { damage = 500 })   -- "Завдає 500 шкоди"; {{ и }} — буквальные скобки
+locale.get("UNITS", { count = 5 })              -- plural-объект { one, few, many, other } по правилам языка
+locale.has(key)  locale.language()  locale.setLanguage("uk")  locale.setFallback({ "uk", "en" })
+locale.reload(id)  locale.unload(id)  locale.list(id)  locale.bind(id)  locale.bundle(id, { prefix = "UI." })
+```
+
+Цепочка: текущий язык → базовый (`pt-br`→`pt`) → fallback → `default` → ключ. Ошибки загрузки не кидают:
+`false, "файл:строка:столбец: сообщение"`; дубли ключей — `locale.warnings()`. JSON не исполняется. Подробно `LOCALE.md`.
+Из Lua файл мода пока не прочесть (нужен нативный `mod.read`).
+
+### 4.59. diplomacy — отношения сторон (api/87, запись server/shared)
+
+```lua
+diplomacy.set(0, 1, "ally")                     -- "ally" | "neutral" | "war"; { asymmetric = true } — только 0->1
+diplomacy.get(0, 1)                             --> "ally" | "neutral" | "war" | "truce" | "self"
+diplomacy.canAttack(0, 1)  diplomacy.isHostile(0, 1)       -- isHostile: только war (цели для ИИ)
+diplomacy.truce(0, 1, { duration = 300, shareVision = true, showAsAlly = true, after = "war" })
+diplomacy.endTruce(0, 1)  diplomacy.shareVision(0, 1, true)  diplomacy.shareControl(0, 1, true)
+diplomacy.onChange(function(ev) end, { owner = mod.id })   -- diplomacy.offOwner(mod.id) при выгрузке
+```
+
+`team` игрока не меняется; без правил: одна команда — союз, разные — война. Защита: `unit.order`
+отменяет атаку на союзника (`player.order` — только по `guard{ playerOrders = true }`); урон — `diplomacy.checkDamage` (настоящий блок — в C++). Команды с `seq`, повтор отбрасывается,
+`diplomacy.fingerprint()` идёт в `desync_watchdog`. Сейв: `diplomacy.link(savedata)`. Подробно `DIPLOMACY.md`.
+
+**world.transaction** (`81_transaction`): связка действий с откатом, только server/shared (клиент — ошибка).
+
+```lua
+local r = world.transaction(function(tx)
+    tx.requireResource(player, "gold", 500)      -- проверка
+    tx.removeResource(player, "gold", 500)       -- обратимо (economy.link(savedata) или world.transaction.link{resources=})
+    local rocket = tx.spawn{ race = "rocket", base = "projectile", x = 100, z = 50 }   -- обратимо
+    tx.addComponent(rocket, "guided", { owner = player })                              -- обратимо
+    tx.applyDamage(target, 300)                  -- НЕОБРАТИМО: исполняется в фазе commit
+    tx.afterCommit(function() end)               -- только после успеха
+    return rocket
+end, { label = "airstrike", mod = "my_mod", player = 0, side = "server" })
+-- r.ok, r.status = committed | rolled_back | partial_failure | rejected, r.reason, r.value, r.id ("tx7"), r.tick, r.ops
+```
+
+Обратимые шаги выполняются сразу (следующий видит хендл/остаток) и откатываются в обратном порядке; необратимые ждут commit.
+`partial_failure` — отмена сама упала либо необратимое применено до сбоя следующего: полного отката нет, подробности в
+`r.ops`, `r.undo_errors`, `r.applied`. Вложенная транзакция → `status = "rejected", reason = "nested_transaction"`; `tx` после
+завершения мёртв (ошибка `finished`). Журнал: `world.transaction.log()`, хук `world.transaction.onFinish(fn)`.
+Откатить spawn-события, которые уже увидели подписчики, нельзя — это отмечено в `ops[].note`.
+
+**abilities.v2** (`82_abilities_v2`, поле `abilities.v2`; старый `abilities.define/fire` из 21 не тронут):
+
+```lua
+abilities.v2.define("airstrike", { target = "point", range = 80, cooldown = 30, cost = { gold = 300 },
+    charges = 2, chargeTime = 20, castTime = 0,                  -- castTime > 0: состояние casting
+    damage = { amount = 500, radius = 12 },                      -- через старый abilities.fire
+    statuses = { { name = "burning", duration = 5 } },           -- на цель (unit/building/self) или на ctx.targets
+    requires = function(ctx) return true end,                    -- или false, "причина"
+    execute = function(ctx) end, onStart = f, onFinish = f, onCancel = f })
+local r = abilities.v2.fire(player, "airstrike", { caster = h, x = 100, z = 50, seq = 77 })
+-- { ok = false, reason = "out_of_range", ability = "airstrike", tick = 18220, detail = "103.1 > 80.0" }
+-- { ok = true, ability, tick, cast = "a5", state = "finished" | "casting" }
+```
+
+Цели: `unit | building | point | area | self | direction`. Порядок проверок и причин: unknown_ability, client_side, no_game, bad_player,
+duplicate_command (`seq`), caster_dead, not_owner, bad_target / target_dead / wrong_target_kind, out_of_range, not_visible
+(`requireVisible` + `abilities.v2.link{ visible = fn }`; точечной видимости в api нет), requirement_failed, busy, cooldown, no_charges,
+insufficient_resource, execute_error (стоимость, заряд и кулдаун возвращаются). Ресурсы — `economy.link(savedata)` или
+`abilities.v2.link{ resources = { get, add } }`. `abilities.v2.can(player, name, params)` — проверка для ИИ без побочных эффектов.
+Клиент: `abilities.v2.request(player, name, params)` шлёт через `link{ send = fn }`, сервер в `net.on` зовёт
+`abilities.v2.handleRequest(fromPlayer, payload)` (лишние поля режутся, владелец caster проверяется). `cancel(cast)`, `cancelCaster(h)`,
+`state(cast)`, `status(player, name)`, `log()`, `onResult(fn)`. Смерть caster во время каста отменяет его (`caster_died`).
+
 ## 5. Замена файлов — assets/
 
 `assets/<путь как в игре>` заменяет файл игры: `assets/data/shaders/tone/tone.frag`.
@@ -893,6 +1068,7 @@ model {
     texture = nil,     -- по желанию: какую текстуру игры заменить; без него — текстура материала с именем модели (ukrcen)
     image = nil,                                             -- по желанию: своя PNG/JPEG в моде вместо картинки из .glb
     playercolor = false,                                     -- true: альфа картинки = где красить цветом игрока
+    rotate = nil,      -- по желанию: градусы вокруг вертикали (против часовой сверху), если модель смотрит не туда; все части сразу
 }
 ```
 
@@ -917,7 +1093,8 @@ model {
 Всё из `.glb` (Blender: File → Export → glTF 2.0, формат glTF Binary, включить **Animation** и **Skinning**;
 объект стоит в начале координат, Z вверх, лицом к −Y, 1 единица = 1 м, пехотинец ≈ 2 м).
 
-**Юнит со своей моделью** — поле `model` в `unit {}`:
+**Юнит со своей моделью** — поле `model` в `unit {}`. Для человека, который делает персонажа впервые, есть отдельное
+руководство с Mixamo, таблицей «симптом — причина — что делать» и заготовкой мода одной командой — **CHARACTERS.md**.
 
 ```lua
 unit {
@@ -926,9 +1103,15 @@ unit {
         file = "models/rifleman.glb",  -- Armature + меш; анимации (Action / NLA-дорожки) экспортируются клипами
         playercolor = true,            -- альфа PNG-текстуры = маска цвета игрока (255 красить, 0 нет)
         scale = 1.0,                   -- множитель размера (меняет и сдвиги в анимации)
+        rotate = nil,                  -- градусы вокруг вертикали, если модель в файле смотрит не в −Y (против часовой сверху; -90: +X -> −Y)
         texture_size = 512,            -- предел стороны текстуры (по умолчанию 512, как у юнитов игры)
         children = false,              -- true: оставить присоединённые части родителя (лошадь, колёса)
         frames = nil,                  -- "direct": если суставы в игре вращаются в обратную сторону (см. MODEL_FORMATS §2)
+        clips = { walk = "Running" },  -- роль игры (walk/idle/attack/death) -> имя анимации файла; иначе роль угадывается по имени
+        animations = { walk = "models/walk.glb" }, -- клипы из ДРУГИХ .glb на том же скелете (Mixamo), перенос по именам костей
+        in_place = true,               -- убрать из ходьбы/бега/покоя запечённое движение вперёд (по умолчанию да)
+        fall_death = true,             -- нет клипа смерти — построить падение назад (по умолчанию да)
+        guess_clips = true,            -- угадывать роль клипа по имени (Run -> walk, Slash -> attack...)
     },
 }
 ```
@@ -965,6 +1148,8 @@ model { file = "models/mill.glb", osm = "data/actors/buildings/commoneur/eurmil.
   модлоадер сам сольёт мелкие кости-«листья» в ближайших предков, в логе будет заметка; красивее упростить арматуру самому);
 - Веса: Weight Paint → **Limit Total = 1** и Normalize All — тогда в Blender видно то же, что покажет игра (одна кость
   на вершину); кость без вершин и без анимации в модель не попадёт;
+- Лицом модель должна смотреть в −Y (вид спереди, Numpad 1: лицо на вас). Если в игре юнит смотрит боком/задом — в content.lua
+  `model = { rotate = 90 }` (или -90, 180: градусы вокруг вертикали; вершины и анимация поворачиваются вместе);
 - Масштаб в анимации кости не хранится — не анимируйте Scale костей (сквош/стретч пропадёт);
 - Модель стоит в начале координат, ступни на Z = 0; в позе покоя (T-pose или как хотите) стоят суставы Armature.
 Осмотр модели до запуска игры — **`python tools/modeldoctor.py model.glb`**: по-русски говорит, сколько костей несёт вершины и что сольётся, есть ли
@@ -974,8 +1159,11 @@ model { file = "models/mill.glb", osm = "data/actors/buildings/commoneur/eurmil.
 
 **Проверка без игры:** `python tools/anim_test/run.py` (нужен MSVC; для `content.lua` на настоящих файлах — папка игры,
 `--game`). Пример мода — `examples/mods/anim_model_example` (тестовые модели из `tools/anim_test/make_glb.py`).
-**В игре не проверено** (см. MODEL_FORMATS.md §7, §9): вид и движение, конвенция кватерниона, гашение присоединённых
-частей, новая анимированная часть здания.
+**Проверено в игре** (MODEL_FORMATS.md §7): новая анимированная часть здания (`ukrcenanim`, лопасти вращаются);
+гашение родной анимированной части здания (подменой её `.oss`). **В игре не проверено**: вид и движение скелетного юнита
+после правок (первая «Кукла» выглядела плохо, подробности неизвестны — свои модели с настоящим ригом, например
+`examples/mods/steve_example`, ещё ждут оценки), направление вращения суставов (`frames = "direct"` — переключатель),
+гашение присоединённых частей родителя-кавалериста, подмена существующей детали здания (`eurmil`).
 
 Нации игры: aus fra eng spa rus ukr pol swe pru ven tur alg net den por pie sax bav hun swi sco tat lit
 (mis — служебная). Новая нация = копия шаблона. Новый юнит = копия родителя + `base`/`prop`;

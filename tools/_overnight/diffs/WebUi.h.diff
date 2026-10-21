@@ -1,0 +1,15 @@
+--- step3/core/WebUi.h	2026-10-08 21:44:03.923016100 +0300
++++ "../../Modloader For Cossacks 3/core/WebUi.h"	2026-10-08 21:50:49.617539700 +0300
+@@ -25,6 +25,12 @@
+     void RequestClose();
+     void RequestReload();
+ 
++    // ui.rpc (api/83_uirpc.lua): послать странице сообщение Lua -> страница. json — объект
++    // {"t":"event"|"call","n":имя,"d":данные,"id":номер}; страница получает его в game._rpc. Выполняется как
++    // обычный RequestEval, но без запуска произвольного текста: json собран модлоадером (nlohmann, все не-ASCII
++    // экранированы), имя и данные туда попадают только как значения. false — страницы нет на экране.
++    bool PushRpc(const std::string& json);
++
+     // Из хука SwapBuffers: команды и насос сообщений CEF. OpenGL не трогает.
+     void OnFrame(HWND window);
+ 

@@ -3,6 +3,7 @@
 #include "../core/Console.h"
 #include "../core/GameApi.h"
 #include "../core/Hooks.h"
+#include "../core/ScriptRunner.h"
 #include "../core/Text.h"
 
 #include <mutex>
@@ -87,6 +88,10 @@ namespace
         const char* tag = (level == Level::Log || level == Level::Err)
                               ? "\x1b[36m[script]\x1b[0m" : "\x1b[35m[engine]\x1b[0m";
         bool isError = (level == Level::Err || level == Level::Error);
+
+        // Во время Call/исполнения копим сообщения об ошибках для отчёта; при поиске строки с ошибкой — глотаем.
+        if (ScriptRunner::OnEngineMessage(msg, isError))
+            return;
 
         if (isError)
         {

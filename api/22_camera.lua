@@ -137,6 +137,21 @@ function camera.height(x, z)
     return native.GetCameraAbsoluteHeightByXZ(num(x, "x"), num(z, "z"))
 end
 
+-- Вернуть камеру игроку: снять слежение и переезд, выключить и стереть треки, режим RTS.
+-- Когда нужно: после camera.trackPlay / cutscene, если управление камерой не вернулось.
+-- Режим 'ccmRTS' игра сама ставит в DoCreate (data/gui/menu.inc/docreate.inc) и после
+-- «следить за юнитом» (onshortcut.inc); отключение треков — по именам нативов, в игре
+-- не проверено. Возвращает nil. Сторона: любая. Каждый шаг в pcall: падение одного не мешает остальным.
+function camera.reset()
+    inGame("reset")
+    pcall(native.SetCameraElasticTargetObject, 0)
+    pcall(native.SetMainCameraMoveToTarget, false)
+    pcall(native.SetCameraTrackListEnable, false)
+    pcall(native.CameraTrackListClear)
+    pcall(native.SetCameraProgressEnable, true)
+    pcall(native.SetCameraControlMode, "ccmRTS")
+end
+
 -- ---------- кинематографические треки ----------
 
 -- Стереть кинематографические треки. Возвращает nil. Сторона: любая. Ошибки: вне партии.

@@ -72,7 +72,15 @@ Lua-модули, которые модлоадер грузит в окруже
 | `69_config.lua` | `config` — конфиг на savedata, нужен link(savedata) |
 | `70_color.lua` | `color` — цвета 0..255, hex (pure) |
 | `71_water.lua` | `water` — водоёмы: add/move/level/remove/list (server/shared), чтение везде |
+| `72_audio.lua` | `audio` — звуки по именам, события -> звуки, накал боя, адаптивная музыка (client); низкий уровень — core/AudioApi.cpp, подробно `../AUDIO.md` |
+| `73_bt.lua` | `bt` — деревья поведения: sequence/selector/parallel, декораторы, cooldown/timeout (pure) |
+| `74_utility.lua` | `utility` — utility-ИИ: кривые, соображения, выбор с инерцией (pure) |
+| `75_bot.lua`, `76_bot_doctrines.lua` | `bot` — ИИ-командир: производство, отряды, волны, оборона, отступление; доктрины и сложность (server/shared), подробно `../AI.md` |
+| `77_cine.lua` | `cine` — кинематограф: пути камеры, режиссёр боя, килкам, замедление (offline), полосы/титры, фоторежим (client), подробно `../CINE.md` |
+| `86_locale.lua` | `locale` — строки модов из JSON: вложенные ключи, `{placeholder}`, plural, fallback языка, namespace мода; подробно `../LOCALE.md` (везде) |
+| `87_diplomacy.lua` | `diplomacy` — союз/нейтралитет/война/перемирие без смены team, защита приказов, журнал команд, отпечаток для watchdog; подробно `../DIPLOMACY.md` (запись: server/shared) |
 | `21_abilities.lua` | `abilities` — server/shared способности с cooldown и area damage через штатный `_misc_DoDamage` |
+| `83_uirpc.lua` | `ui.rpc` — методы и события между страницей CEF и Lua мода (`handle/on/emit/call/bind`); без eval, только имя + JSON (client) |
 | `90_call.lua` | `api_call` — вход для страниц (`game.api` в JS) |
 
 Справочник по всем переменным и полям игры — `GAME_STATE.md`, по экранам и кнопкам — `GAME_SCREENS.md`.
@@ -91,11 +99,13 @@ local gen = map.settings().gen
 
 ```js
 const list = await game.api('saves.list');          // [{ name, date }, ...]
-await game.api('profile.set', 'sndmaster', 0.5);    // любые аргументы, ответ — объект
+await game.api('profile.set', 'sndmaster', 0.5);    // аргументы — JSON, ответ — объект
 const slot = await game.api('state.read', 'gMap.players[0]');
 ```
 
-`game.api('a.b', x, y)` вызывает в игре функцию `a.b(x, y)` и возвращает результат через JSON.
+`game.api('a.b', x, y)` вызывает в игре функцию `a.b(x, y)` и возвращает результат через JSON — но только если `a.b`
+есть в белом списке страниц (`kPageApi` в `core/WebUi.cpp`: чтение состояния, камера, сохранения, профиль). Остальное
+со страницы не вызывается: логику, которая меняет игру, мод оформляет как метод `ui.rpc` в своём Lua.
 
 ## Способности и взрывы (`abilities`)
 

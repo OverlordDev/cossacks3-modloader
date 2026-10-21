@@ -922,6 +922,24 @@ for _, fn in ipairs({ run_util_pure, run_util_sim, run_util_world }) do
 end
 passed, failed = passed + utilPassed, failed + utilFailed
 print(("utility modules: 11, tests %d/%d"):format(utilPassed, utilPassed + utilFailed))
+-- системные модули 78+: отдельный стенд core_api_test.lua, свой счёт
+dofile(here .. "/core_api_test.lua")
+do
+    local p, fl = run_core_api(root)
+    passed, failed = passed + p, failed + fl
+    print(("core api modules (78+): tests %d/%d"):format(p, p + fl))
+end
+-- locale (86) и diplomacy (87): отдельные стенды locale_test.lua / diplomacy_test.lua, свой счёт
+for _, f in ipairs({ "locale_test", "diplomacy_test", "uirpc_test", "orders_map_test" }) do
+    dofile(here .. "/" .. f .. ".lua")
+end
+-- ui.rpc (83): стенд uirpc_test.lua, свой счёт
+for _, spec in ipairs({ { "locale", run_locale }, { "diplomacy", run_diplomacy }, { "ui.rpc", run_uirpc },
+                         { "orders.useMapSm", run_orders_map } }) do
+    local p, fl = spec[2](root)
+    passed, failed = passed + p, failed + fl
+    print(("%s: tests %d/%d"):format(spec[1], p, p + fl))
+end
 -- Итог печатается ПОСЛЕДНИМ: tools/run_tests.py показывает рядом с названием
 -- набора его последнюю строку, и раньше там оказывалось "failed: 0" из отчёта
 -- утилит — даже когда падали проверки api.

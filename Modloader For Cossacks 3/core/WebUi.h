@@ -25,6 +25,12 @@ namespace WebUi
     void RequestClose();
     void RequestReload();
 
+    // ui.rpc (api/83_uirpc.lua): послать странице сообщение Lua -> страница. json — объект
+    // {"t":"event"|"call","n":имя,"d":данные,"id":номер}; страница получает его в game._rpc. Выполняется как
+    // обычный RequestEval, но без запуска произвольного текста: json собран модлоадером (nlohmann, все не-ASCII
+    // экранированы), имя и данные туда попадают только как значения. false — страницы нет на экране.
+    bool PushRpc(const std::string& json);
+
     // Из хука SwapBuffers: команды и насос сообщений CEF. OpenGL не трогает.
     void OnFrame(HWND window);
 

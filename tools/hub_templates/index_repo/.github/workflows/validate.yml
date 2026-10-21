@@ -1,0 +1,16 @@
+# Проверяет index.json при каждом pull request: схему и, главное, каждую закреплённую версию —
+# скачивает архив релиза, сверяет sha256 и размер, смотрит содержимое (пути, запрещённые файлы, manifest.lua).
+name: Validate index
+on:
+  pull_request:
+    paths: ["index.json"]
+  push:
+    paths: ["index.json"]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python validate_index.py index.json

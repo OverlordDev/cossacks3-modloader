@@ -4,19 +4,25 @@
 #include "MemMap.h"
 #include "ModCheck.h"
 #include "Assets.h"
+#include "AudioEngine.h"
 #include "Checksum.h"
 #include "Console.h"
 #include "DevConsole.h"
 #include "Engine.h"
 #include "Events.h"
 #include "FrameStats.h"
+#include "LightProbe.h"
+#include "Gizmo.h"
 #include "Game.h"
+#include "HubApi.h"
+#include "LobbyApi.h"
 #include "Hooks.h"
 #include "LuaHost.h"
 #include "Net.h"
 #include "Overlay.h"
 #include "Profiler.h"
 #include "ScriptRunner.h"
+#include "MultiInstance.h"
 #include "Ui.h"
 #include "WebUi.h"
 
@@ -77,6 +83,8 @@ namespace
                     LuaHost::OnNetMessage(direction, mod, event, data, from);
             });
             ModCheck::Install();
+            HubApi::Install(); // ModHub: версия игры, перезагрузка Lua после установки
+            LobbyApi::Install(); // свой сервер лобби и подмена списка серверов игры
             Ui::Install();
             Ui::SetPressHandler(LuaHost::OnUiPress);
         }
@@ -108,6 +116,7 @@ DWORD WINAPI Loader::MainThread(LPVOID param)
     bool hooks = Hooks::Init();
     if (hooks)
     {
+        MultiInstance::Install(); // dev: несколько экземпляров игры на одном компьютере (C3ML_INSTANCE)
         if (!MemMap::InstallAllocHook())
             LOG_WARN("MemMap alloc hook failed to install (.allocs unavailable)");
         if (!WebUi::InstallKeyHooks())
@@ -120,8 +129,13 @@ DWORD WINAPI Loader::MainThread(LPVOID param)
             LOG_WARN("Assets failed to install — mods cannot replace game files");
         if (!ScriptLog::Install())
             LOG_WARN("ScriptLog failed to install");
+        if (!LightProbe::Install())
+            LOG_WARN("LightProbe failed to install (gfx.lightProbe unavailable)");
+        if (!Gizmo::Install())
+            LOG_WARN("Gizmo failed to install (no outlines in the 3D scene)");
     }
 
+    Audio::Install(); // аудио-поток ждёт, пока игра создаст контекст OpenAL; сам по себе звука не издаёт
     DevConsole::Start();
     bool scriptParts = false;
     if (!Engine::Ready())
@@ -162,9 +176,17 @@ DWORD WINAPI Loader::MainThread(LPVOID param)
         Sleep(100);
     DevConsole::Stop();
     LuaHost::Shutdown(); // до Uninstall: Lua закрывается в главном потоке игры через нашу оконную процедуру
+    HubApi::Shutdown();  // отменяет закачки и ждёт их потоки
+    LobbyApi::Shutdown(); // останавливает свой сервер лобби (его поток исполняет код этой DLL)
+    Audio::Shutdown();   // после Lua: голоса мода уже никому не нужны; до Hooks — поток использует OpenAL игры
     WebUi::Shutdown();   // до Overlay: CefShutdown тоже исполняется в хуке SwapBuffers
     Overlay::Shutdown(); // до Hooks::Shutdown: освобождение идёт в хуке SwapBuffers
     ScriptRunner::Uninstall();
+    // Кто из двух стоял сверху, тот снимается первым, а второй — следующим проходом (оба снимаются «только если
+    // сверху»; порядок зависит от того, кто раньше увидел окно). Побитовое &: оба вызова нужны каждый раз.
+    bool windowFree = false;
+    for (int pass = 0; pass < 3 && !windowFree; ++pass)
+        windowFree = Overlay::ReleaseWindow() & ScriptRunner::ReleaseWindow();
     Hooks::Shutdown();
     // Ждём выхода потоков из наших detour (счётчик Hooks::InFlight во всех хуках)
     // вместо слепого Sleep(200): иначе возможен use-after-free при SwapBuffers,
@@ -180,5 +202,7 @@ DWORD WINAPI Loader::MainThread(LPVOID param)
         if (auto onExit = reinterpret_cast<OnCoreExit_t>(GetProcAddress(loader, "Loader_OnCoreExit")))
             onExit(GetCurrentThreadId(), reload);
 
+    if (!windowFree)
+        ExitThread(0); // окно всё ещё зовёт нашу процедуру: DLL остаётся в памяти (иначе сбой при первом же сообщении окна)
     FreeLibraryAndExitThread(self, 0);
 }

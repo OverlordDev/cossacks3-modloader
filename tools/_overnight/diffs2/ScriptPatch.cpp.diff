@@ -1,0 +1,17 @@
+--- tools/_overnight/step8/core/ScriptPatch.cpp	2026-10-08 22:26:53.274813700 +0300
++++ "Modloader For Cossacks 3/core/ScriptPatch.cpp"	2026-10-08 22:27:22.457599700 +0300
+@@ -477,9 +477,13 @@
+                "DScriptSetgDbgString0('ML:unit.order|'+IntToStr(goHnd)+'|'+IntToStr(itype)+'|'+IntToStr(itrghnd)+'|'+"
+                "FloatToStr(ix)+'|'+FloatToStr(iy)); if (DScriptGetgDbgString0='ML:block') then begin Result := nil; exit; end;\r\n";
+     // unit.damage: весь урон — ближний бой, выстрелы, картечь, взрывы, по площади — идёт через _misc_DoDamage.
++    // Строка та же ('ML:' — вычёркивается из контрольной суммы лобби), но после неё стоит проверка отмены, как у
++    // unit.order: страж (событие unit.damage.guard, подписчики только по просьбе мода) может ответить ML:block, и функция
++    // выходит до применения урона. Процедура без результата, поэтому exit без значения. В игре НЕ проверено.
+     if (key == "data\\scripts\\lib\\miscext2.script")
+         return "@begin _misc_DoDamage\r\n"
+-               "DScriptSetgDbgString0('ML:unit.damage|'+IntToStr(goHnd)+'|'+IntToStr(trgHnd)+'|'+IntToStr(indamage));\r\n";
++               "DScriptSetgDbgString0('ML:unit.damage|'+IntToStr(goHnd)+'|'+IntToStr(trgHnd)+'|'+IntToStr(indamage)); "
++               "if (DScriptGetgDbgString0='ML:block') then exit;\r\n";
+     // savedata: строковая глобальная переменная для данных модов — движок сам пишет её в сейв и читает
+     // при загрузке (список serialized в dmscript.source).
+     if (key == "data\\scripts\\dmscript.global")

@@ -1,0 +1,65 @@
+--- tools/_overnight/step8/core/Events.cpp	2026-10-08 22:26:53.187504900 +0300
++++ "Modloader For Cossacks 3/core/Events.cpp"	2026-10-08 22:27:22.456597400 +0300
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <map>
+ #include <set>
++#include <atomic>
+ #include <mutex>
+ 
+ namespace
+@@ -52,6 +53,9 @@
+     std::vector<Subscription> g_subs;
+     std::map<std::string, Counter> g_counters;
+     int g_nextId = 1;
++    // Сколько подписчиков у unit.damage.guard (ставится diplomacy.guard{ damage = "block" }). Пока 0, удар не стоит
++    // ни одного лишнего вызова: ни события, ни поиска подписчиков.
++    std::atomic<int> g_guardSubs{ 0 };
+     std::mutex g_mutex; // подписки/счётчики читаются и из потока консоли
+ 
+     ULONGLONG g_lastMaintain = 0;
+@@ -112,7 +116,19 @@
+             const char* bar = strchr(body, '|');
+             bool saved = g_blockRequested; // события бывают вложенными
+             g_blockRequested = false;
+-            Dispatch(bar ? std::string(body, bar) : std::string(body), bar ? std::string(bar + 1) : std::string());
++            const std::string event = bar ? std::string(body, bar) : std::string(body);
++            const std::string payload = bar ? std::string(bar + 1) : std::string();
++            // Урон: страж спрашивается ДО обычного unit.damage. Отменённый удар обычные подписчики (опыт, звук,
++            // камера) не видят — иначе они считали бы урон, которого не было. Подписчиков стража нет — ни одного
++            // лишнего вызова на удар. Вставка в _misc_DoDamage после ответа ML:block делает exit (ScriptPatch::Builtin).
++            bool guarded = false;
++            if (g_guardSubs.load(std::memory_order_relaxed) > 0 && event == "unit.damage")
++            {
++                Events::Emit("unit.damage.guard", payload);
++                guarded = g_blockRequested;
++            }
++            if (!guarded)
++                Dispatch(event, payload);
+             // Ответ для вставки: 'ML:block' — прервать состояние (см. kBlockCheck в Events.h).
+             oTrampoline(GameApi::DelphiString(g_blockRequested ? "ML:block" : "").get());
+             g_blockRequested = saved;
+@@ -647,6 +663,8 @@
+ {
+     std::lock_guard lock(g_mutex);
+     int id = g_nextId++;
++    if (event == "unit.damage.guard")
++        ++g_guardSubs;
+     g_subs.push_back({ id, event, std::move(handler) });
+     return id;
+ }
+@@ -654,7 +672,13 @@
+ void Events::Unsubscribe(int id)
+ {
+     std::lock_guard lock(g_mutex);
+-    std::erase_if(g_subs, [id](const Subscription& s) { return s.id == id; });
++    std::erase_if(g_subs, [id](const Subscription& s) {
++        if (s.id != id)
++            return false;
++        if (s.event == "unit.damage.guard")
++            --g_guardSubs;
++        return true;
++    });
+ }
+ 
+ void Events::SetScriptArg(const std::string& value)

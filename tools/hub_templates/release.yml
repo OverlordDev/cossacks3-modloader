@@ -1,0 +1,45 @@
+# Шаблон GitHub Action для мода Cossacks 3: по тегу v<версия> собирает архив для ModHub и создаёт релиз.
+#
+# Положите файл в  .github/workflows/release.yml  репозитория мода (manifest.lua — в корне репозитория).
+# Выпуск версии:  git tag v1.2.0 && git push origin v1.2.0   (тег должен совпасть с version в manifest.lua).
+# Архив получает имя <id>-<версия>.zip и единственную корневую папку <id>/ — так его ждёт ModHub.
+name: Release mod
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read id and version from manifest.lua
+        id: mod
+        run: |
+          ID=$(grep -m1 -oP '^\s*id\s*=\s*"\K[^"]+' manifest.lua)
+          VER=$(grep -m1 -oP '^\s*version\s*=\s*"\K[^"]+' manifest.lua)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Tag must match the version in manifest.lua
+        run: test "v${{ steps.mod.outputs.version }}" = "${GITHUB_REF_NAME}"
+      - name: Build archive
+        run: |
+          set -e
+          ID='${{ steps.mod.outputs.id }}'
+          VER='${{ steps.mod.outputs.version }}'
+          mkdir -p "dist/$ID"
+          rsync -a --exclude='.git' --exclude='.github' --exclude='dist' ./ "dist/$ID/"
+          # ModHub не принимает исполняемые файлы — лучше узнать об этом здесь, а не у игрока
+          if find "dist/$ID" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.bat' -o -iname '*.cmd' -o -iname '*.ps1' -o -iname '*.vbs' -o -iname '*.msi' -o -iname '*.lnk' \) | grep -q .; then
+            echo "executable files are not allowed in a mod"; exit 1
+          fi
+          (cd dist && zip -r -X -9 "$ID-$VER.zip" "$ID")
+          sha256sum "dist/$ID-$VER.zip" | tee dist/sha256.txt
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/${{ steps.mod.outputs.id }}-${{ steps.mod.outputs.version }}.zip" \
+            --title "${{ steps.mod.outputs.id }} ${{ steps.mod.outputs.version }}" --generate-notes
+          echo "sha256 (для записи в index.json):" && cat dist/sha256.txt

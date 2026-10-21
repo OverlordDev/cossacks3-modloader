@@ -1,14 +1,27 @@
 #include "pch.h"
+#include "Assets.h"
+#include "AudioApi.h"
+#include "HubApi.h"
+#include "LobbyApi.h"
+#include "StoreApi.h"
 #include "CrashHandler.h"
+#include "FrameStats.h"
 #include "LuaHost.h"
 #include "Overlay.h"
 #include "Console.h"
 #include "Events.h"
 #include "Game.h"
 #include "GfxApi.h"
+#include "JsonLua.h"
+#include "ModFile.h"
 #include "NativeCall.h"
 #include "Net.h"
 #include "PostFx.h"
+#include "EnvColors.h"
+#include "LightProbe.h"
+#include "Lights.h"
+#include "Gizmo.h"
+#include "ScriptPatch.h"
 #include "ScriptRunner.h"
 #include "SteamPresence.h"
 #include "Text.h"
@@ -116,6 +129,24 @@ namespace
                 state[line.substr(0, eq)] = line.compare(eq + 1, 1, "1") == 0;
         }
         return state;
+    }
+
+    // modloader/modorder.txt: строки "id=priority" — порядок загрузки, выбранный игроком в ModHub (вкладка «Установленные»).
+    // Перекрывает priority из manifest.lua у модов из mods/; тот же файл читает Assets для замены файлов и патчей.
+    std::map<std::string, int> LoadOrderOverrides()
+    {
+        std::map<std::string, int> ov;
+        std::ifstream in(ModsDir().parent_path() / L"modorder.txt");
+        std::string line;
+        while (std::getline(in, line))
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            size_t eq = line.find('=');
+            if (!line.empty() && line[0] != '#' && eq != std::string::npos && eq > 0)
+                ov[line.substr(0, eq)] = atoi(line.c_str() + eq + 1);
+        }
+        return ov;
     }
 
     void SaveModState(const std::map<std::string, bool>& state)
@@ -482,12 +513,20 @@ namespace
         return 0;
     }
 
+    // Почему последний ScriptCall не удался (для сообщения в Lua): состояние, строка кода, слова движка.
+    std::string ScriptFailure()
+    {
+        const std::string& why = ScriptRunner::LastError();
+        return why.empty() ? "see the [engine]/Pascal messages above" : Text::AnsiToUtf8(why);
+    }
+
     // Синхронный вызов скрипта; результат ML_RET(...) — строкой (или nil).
-    bool ScriptCall(const std::string& code, const std::string& arg, std::string* result)
+    bool ScriptCall(const std::string& code, const std::string& arg, std::string* result,
+                    ScriptRunner::SmKind kind = ScriptRunner::SmKind::Gui)
     {
         bool created = false;
         auto started = std::chrono::steady_clock::now();
-        bool ok = ScriptRunner::Call(Text::Utf8ToAnsi(code), Text::Utf8ToAnsi(arg), result, &created);
+        bool ok = ScriptRunner::CallIn(kind, Text::Utf8ToAnsi(code), Text::Utf8ToAnsi(arg), result, &created);
         auto spent = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - started).count();
 
@@ -509,7 +548,33 @@ namespace
         std::string arg = luaL_optstring(L, 2, "");
         std::string result;
         if (!ScriptCall(code, arg, &result))
-            return luaL_error(L, "game script failed (see [engine] messages above)");
+            return luaL_error(L, "game script failed: %s", ScriptFailure().c_str());
+        lua_pushstring(L, result.c_str());
+        return 1;
+    }
+
+    // game.execIn(where, code [, arg]) -> строка из ML_RET или nil. where: "gui" (как game.exec) | "map" — игровая
+    // state machine партии. План Б для приказов (CPP_FIX_REPORT.md §3): ЗАЧЕМ — у GUI-машины другой набор подключённых
+    // библиотек, и тяжёлая функция игры может не скомпилироваться там, а в машине карты скомпилируется.
+    // Адрес StateMachineGetMapSMHandle взят из NativesTable.inc; в игре НЕ проверено. Нет партии — ошибка.
+    // Состояния кэшируются по тексту отдельно для каждой SM, как у game.exec. Только server.
+    int l_gameExecIn(lua_State* L)
+    {
+        std::string where = luaL_checkstring(L, 1);
+        std::string code = luaL_checkstring(L, 2);
+        std::string arg = luaL_optstring(L, 3, "");
+        ScriptRunner::SmKind kind;
+        if (where == "gui")
+            kind = ScriptRunner::SmKind::Gui;
+        else if (where == "map")
+            kind = ScriptRunner::SmKind::Map;
+        else
+            return luaL_error(L, "game.execIn: unknown state machine '%s' (gui | map)", where.c_str());
+        if (kind == ScriptRunner::SmKind::Map && !Game::InGame())
+            return luaL_error(L, "game.execIn('map'): no active game");
+        std::string result;
+        if (!ScriptCall(code, arg, &result, kind))
+            return luaL_error(L, "game script failed in %s: %s", where.c_str(), ScriptFailure().c_str());
         lua_pushstring(L, result.c_str());
         return 1;
     }
@@ -522,7 +587,7 @@ namespace
         code.replace(code.find('#'), 1, expr);
         std::string result;
         if (!ScriptCall(code, "", &result))
-            return luaL_error(L, "cannot evaluate '%s' (see [engine] messages above)", expr.c_str());
+            return luaL_error(L, "cannot evaluate '%s': %s", expr.c_str(), ScriptFailure().c_str());
         lua_pushstring(L, result.c_str());
         return 1;
     }
@@ -562,6 +627,61 @@ namespace
         return 1;
     }
 
+    // game.patchFailures() -> { {who, line, cmd, arg, why, builtin, generated, effect}, ... }
+    // Блоки патчей скриптов игры, которые не легли (якорь не найден: игра обновилась или мод ошибся).
+    // Пустая таблица — все легли. Встроенные (builtin = true) убивают события/сохранения модлоадера.
+    int l_gamePatchFailures(lua_State* L)
+    {
+        std::vector<ScriptPatch::Failure> list = ScriptPatch::Failures();
+        lua_createtable(L, static_cast<int>(list.size()), 0);
+        int index = 0;
+        for (const ScriptPatch::Failure& f : list)
+        {
+            lua_createtable(L, 0, 8);
+            auto str = [&](const char* key, const std::string& v) {
+                lua_pushstring(L, Text::AnsiToUtf8(v).c_str());
+                lua_setfield(L, -2, key);
+            };
+            str("who", f.who);
+            str("cmd", f.cmd);
+            str("arg", f.arg);
+            str("why", f.why);
+            str("effect", f.effect);
+            lua_pushinteger(L, f.line);
+            lua_setfield(L, -2, "line");
+            lua_pushboolean(L, f.builtin);
+            lua_setfield(L, -2, "builtin");
+            lua_pushboolean(L, f.generated);
+            lua_setfield(L, -2, "generated");
+            lua_rawseti(L, -2, ++index);
+        }
+        return 1;
+    }
+
+    // ui._rpcPush(kind, name, data [, id]) -> bool. Внутренний вызов api/83_uirpc.lua: сообщение Lua -> страница.
+    // kind "event" | "call". Данные становятся JSON (функции -> null), в страницу идёт готовый литерал.
+    int l_uiRpcPush(lua_State* L)
+    {
+        std::string kind = luaL_checkstring(L, 1);
+        std::string name = luaL_checkstring(L, 2);
+        if (kind != "event" && kind != "call")
+            return luaL_error(L, "ui.rpc: bad message kind '%s'", kind.c_str());
+        JsonLua::Json msg = JsonLua::Json::object();
+        msg["t"] = kind;
+        msg["n"] = name; // имя проверено api/83_uirpc.lua: только ASCII
+        if (!lua_isnoneornil(L, 3))
+            msg["d"] = JsonLua::FromLua(L, 3);
+        if (lua_isstring(L, 4))
+            msg["id"] = std::string(lua_tostring(L, 4));
+        // ensure_ascii: всё не-ASCII уходит escape-последовательностями, а строка JSON — корректным выражением JavaScript.
+        std::string text = msg.dump(-1, ' ', true, JsonLua::Json::error_handler_t::replace);
+        constexpr size_t kMaxRpc = 256 * 1024;
+        if (text.size() > kMaxRpc)
+            return luaL_error(L, "ui.rpc: message is too large (%d bytes, max 256 KB)", static_cast<int>(text.size()));
+        lua_pushboolean(L, WebUi::PushRpc(text));
+        return 1;
+    }
+
     int l_gameIsAuthority(lua_State* L)
     {
         lua_pushboolean(L, Game::IsAuthority());
@@ -590,6 +710,23 @@ namespace
             lua_pushinteger(L, t);
             lua_pushinteger(L, d);
             Call(4, 0, who);
+            return;
+        }
+        // Страж урона (до удара): function(event, attacker, target, damage); true — отменить удар. Подписчиков нет,
+        // пока мод не попросит (diplomacy.guard{ damage = "block" }). Решение обязано быть одинаковым на всех машинах.
+        if (event == "unit.damage.guard")
+        {
+            int a = 0, t = 0, d = 0;
+            sscanf_s(payload.c_str(), "%d|%d|%d", &a, &t, &d);
+            lua_pushinteger(L, a);
+            lua_pushinteger(L, t);
+            lua_pushinteger(L, d);
+            if (Call(4, 1, who))
+            {
+                if (lua_isboolean(L, -1) && lua_toboolean(L, -1)) // только настоящее true: случайный truthy-результат не отменяет
+                    Events::RequestBlock();
+                lua_pop(L, 1);
+            }
             return;
         }
         // Приказ любому юниту (игрок, ИИ, сеть): function(event, handle, type, target, x, z); true — отменить.
@@ -1297,7 +1434,8 @@ namespace
         Mod* mod = ModFromUpvalue(L);
         std::string sub = luaL_optstring(L, 1, "");
         // Только внутри мода: ".." и абсолютные пути не пропускаем.
-        if (sub.find("..") != std::string::npos || sub.find(':') != std::string::npos)
+        if (sub.find("..") != std::string::npos || sub.find(':') != std::string::npos ||
+            (!sub.empty() && (sub[0] == '/' || sub[0] == '\\')))
             return luaL_error(L, "mod.files: only folders inside the mod are allowed");
 
         fs::path dir = sub.empty() ? mod->dir : mod->dir / fs::path(sub);
@@ -1311,6 +1449,39 @@ namespace
             lua_pushstring(L, entry.path().filename().string().c_str());
             lua_rawseti(L, -2, ++n);
         }
+        return 1;
+    }
+
+    // mod.path("audio/shot.ogg") — полный путь к файлу внутри папки мода (для audio.load и подобного).
+    int l_modPath(lua_State* L)
+    {
+        Mod* mod = ModFromUpvalue(L);
+        std::string sub = luaL_optstring(L, 1, "");
+        if (sub.find("..") != std::string::npos || sub.find(':') != std::string::npos ||
+            (!sub.empty() && (sub[0] == '/' || sub[0] == '\\')))
+            return luaL_error(L, "mod.path: only paths inside the mod are allowed");
+        fs::path p = sub.empty() ? mod->dir : mod->dir / fs::path(std::u8string(sub.begin(), sub.end()));
+        std::u8string u = p.u8string();
+        lua_pushlstring(L, reinterpret_cast<const char*>(u.data()), u.size());
+        return 1;
+    }
+
+    // mod.read("locale/ru.json") -> текст файла или nil, "причина". Файл строго внутри папки мода и до 1 МБ
+    // (core/ModFile.cpp: без "..", дисков и абсолютных путей; symlink/junction наружу не пускают — проверяется итоговый
+    // путь открытого файла). Нужен api/86_locale.lua; заодно годится для любых данных мода (таблицы, JSON).
+    // Содержимое — сырые байты: разбор и кодировка на стороне мода. Любая сторона (client/server/shared).
+    int l_modRead(lua_State* L)
+    {
+        Mod* mod = ModFromUpvalue(L);
+        std::string rel = luaL_checkstring(L, 1);
+        std::string data, error;
+        if (!ModFile::Read(mod->dir, rel, &data, &error))
+        {
+            lua_pushnil(L);
+            lua_pushfstring(L, "mod.read: %s", error.c_str());
+            return 2;
+        }
+        lua_pushlstring(L, data.data(), data.size());
         return 1;
     }
 
@@ -1639,6 +1810,72 @@ end
         return 1;
     }
 
+    // ---------- API: perf (client-only замеры кадров) ----------
+    // perf.now() — метка времени (секунды); perf.since(t) — итог по кадрам после метки или nil;
+    // perf.info() — что влияет на цифры (доля треугольников юнитов из lod.txt);
+    // perf.save(имя, текст) — файл в modloader/bench/ (только имя, без пути). Пишет перед выходом на диск —
+    // Lua не имеет io, а результаты замера надо сохранять между запусками игры.
+
+    int l_perfNow(lua_State* L)
+    {
+        lua_pushnumber(L, FrameStats::Now());
+        return 1;
+    }
+
+    int l_perfSince(lua_State* L)
+    {
+        FrameStats::Summary s;
+        if (!FrameStats::Measure(luaL_checknumber(L, 1), &s))
+        {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_newtable(L);
+        auto num = [&](const char* k, double v) { lua_pushnumber(L, v); lua_setfield(L, -2, k); };
+        num("frames", static_cast<double>(s.frames));
+        num("seconds", s.seconds);
+        num("avg_fps", s.avgFps);
+        num("avg_ms", s.avgMs);
+        num("median_ms", s.medianMs);
+        num("p99_ms", s.p99Ms);
+        num("low1_fps", s.low1Fps);
+        num("worst_ms", s.worstMs);
+        num("draws", s.avgDraws);
+        num("indices", s.avgIndices);
+        return 1;
+    }
+
+    int l_perfInfo(lua_State* L)
+    {
+        lua_newtable(L);
+        lua_pushinteger(L, Assets::LodPercent());
+        lua_setfield(L, -2, "lod_units");
+        return 1;
+    }
+
+    int l_perfSave(lua_State* L)
+    {
+        std::string name = luaL_checkstring(L, 1);
+        size_t len = 0;
+        const char* text = luaL_checklstring(L, 2, &len);
+        for (char c : name)
+            if (!(isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.'))
+                return luaL_error(L, "perf.save: имя файла — только буквы, цифры, _ - .");
+        if (name.find("..") != std::string::npos)
+            return luaL_error(L, "perf.save: имя файла без '..'");
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::filesystem::path dir = std::filesystem::path(exe).parent_path() / L"modloader" / L"bench";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::ofstream out(dir / name, std::ios::binary | std::ios::trunc);
+        out.write(text, static_cast<std::streamsize>(len));
+        if (!out)
+            return luaL_error(L, "perf.save: не записать %s", (dir / name).string().c_str());
+        lua_pushstring(L, (dir / name).string().c_str());
+        return 1;
+    }
+
     // ---------- API: steam (client-only Rich Presence) ----------
     // Только главный поток игры (там живёт Steam). Чужие потоки — в очередь.
     // Строки уже UTF-8 из Lua: в ANSI не перекодируем (русские имена).
@@ -1882,6 +2119,606 @@ end
         return 0;
     }
 
+    // gfx.lightProbe() — разведка кадра для самодельного света: результат в журнале, строки [lightprobe].
+    // gfx.viewCenter() -> x, y, z точки земли в середине экрана (nil — кадра ещё не было или не в партии)
+    int l_viewCenter(lua_State* L)
+    {
+        float x, y, z;
+        if (!Gizmo::ViewCenter(&x, &y, &z))
+            return 0;
+        lua_pushnumber(L, x);
+        lua_pushnumber(L, y);
+        lua_pushnumber(L, z);
+        return 3;
+    }
+
+    // gfx.objectPosition(handle) -> x, y, z (y — вверх); nil — handle не объект игры или объект исчез
+    int l_objectPosition(lua_State* L)
+    {
+        const uint32_t handle = static_cast<uint32_t>(static_cast<int32_t>(luaL_checkinteger(L, 1)));
+        float p[3];
+        if (!Gizmo::ObjectPosition(handle, p))
+            return 0;
+        lua_pushnumber(L, p[0]);
+        lua_pushnumber(L, p[1]);
+        lua_pushnumber(L, p[2]);
+        return 3;
+    }
+
+    int l_lightProbe(lua_State*)
+    {
+        LightProbe::Request();
+        return 0;
+    }
+
+    // ---------- API: gfx.lights (самодельные точечные источники света) ----------
+
+    // Поля из таблицы поверх base: x, y, z, radius, intensity, color = {r, g, b} (0..255).
+    void ReadLight(lua_State* L, int index, Lights::Light* light)
+    {
+        auto number = [&](const char* key, float* out) {
+            lua_getfield(L, index, key);
+            if (lua_isnumber(L, -1))
+                *out = static_cast<float>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+        };
+        number("x", &light->x);
+        number("y", &light->y);
+        number("z", &light->z);
+        number("radius", &light->radius);
+        number("intensity", &light->intensity);
+        number("dx", &light->dx);
+        number("dy", &light->dy);
+        number("dz", &light->dz);
+        number("ttl", &light->ttl);
+        lua_getfield(L, index, "follow"); // handle объекта; 0 — отвязать
+        if (lua_isinteger(L, -1))
+            light->follow = static_cast<uint32_t>(static_cast<int32_t>(lua_tointeger(L, -1)));
+        lua_pop(L, 1);
+        lua_getfield(L, index, "keep");
+        if (lua_isboolean(L, -1))
+            light->keep = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, index, "fade");
+        if (lua_isboolean(L, -1))
+            light->fade = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, index, "shadow");
+        if (lua_isboolean(L, -1))
+            light->shadow = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, index, "color");
+        if (lua_istable(L, -1))
+        {
+            float* rgb[3] = { &light->r, &light->g, &light->b };
+            for (int i = 0; i < 3; ++i)
+            {
+                lua_rawgeti(L, -1, i + 1);
+                if (lua_isnumber(L, -1))
+                    *rgb[i] = static_cast<float>(lua_tonumber(L, -1));
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+        if (light->radius < 0.01f)
+            light->radius = 0.01f;
+    }
+
+    void PushLight(lua_State* L, const Lights::Light& l)
+    {
+        lua_newtable(L);
+        lua_pushinteger(L, l.id);     lua_setfield(L, -2, "id");
+        lua_pushnumber(L, l.x);       lua_setfield(L, -2, "x");
+        lua_pushnumber(L, l.y);       lua_setfield(L, -2, "y");
+        lua_pushnumber(L, l.z);       lua_setfield(L, -2, "z");
+        lua_pushnumber(L, l.radius);  lua_setfield(L, -2, "radius");
+        lua_pushnumber(L, l.intensity); lua_setfield(L, -2, "intensity");
+        lua_pushboolean(L, l.shadow); lua_setfield(L, -2, "shadow");
+        if (l.follow)
+        {
+            lua_pushinteger(L, static_cast<int32_t>(l.follow)); lua_setfield(L, -2, "follow");
+            lua_pushnumber(L, l.dx); lua_setfield(L, -2, "dx");
+            lua_pushnumber(L, l.dy); lua_setfield(L, -2, "dy");
+            lua_pushnumber(L, l.dz); lua_setfield(L, -2, "dz");
+            lua_pushboolean(L, l.keep); lua_setfield(L, -2, "keep");
+        }
+        if (l.ttl > 0.0f)
+        {
+            lua_pushnumber(L, l.ttl); lua_setfield(L, -2, "ttl");
+            lua_pushboolean(L, l.fade); lua_setfield(L, -2, "fade");
+        }
+        lua_newtable(L);
+        lua_pushnumber(L, l.r); lua_rawseti(L, -2, 1);
+        lua_pushnumber(L, l.g); lua_rawseti(L, -2, 2);
+        lua_pushnumber(L, l.b); lua_rawseti(L, -2, 3);
+        lua_setfield(L, -2, "color");
+    }
+
+    // gfx.lights.add{ x=, y=, z=, radius=, intensity=, color={r,g,b},
+    //                 follow=<handle объекта>, dx=, dy=, dz=, keep=, ttl=<сек>, fade= } -> id
+    int l_lightsAdd(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        Lights::Light light;
+        ReadLight(L, 1, &light);
+        float probe[3];
+        if (light.follow && !Gizmo::ObjectPosition(light.follow, probe))
+            return luaL_error(L, "gfx.lights.add: follow = %d is not a game object", static_cast<int>(light.follow));
+        int id = Lights::Add(light);
+        if (!id)
+            return luaL_error(L, "gfx.lights.add: at most %d lights", Lights::kMaxLights);
+        lua_pushinteger(L, id);
+        return 1;
+    }
+
+    // gfx.lights.set(id, { ... }) — меняет только указанные поля
+    int l_lightsSet(lua_State* L)
+    {
+        int id = static_cast<int>(luaL_checkinteger(L, 1));
+        luaL_checktype(L, 2, LUA_TTABLE);
+        Lights::Light light;
+        if (!Lights::Get(id, &light))
+            return luaL_error(L, "gfx.lights.set: no light #%d", id);
+        const uint32_t before = light.follow;
+        ReadLight(L, 2, &light);
+        float probe[3];
+        if (light.follow && light.follow != before && !Gizmo::ObjectPosition(light.follow, probe))
+            return luaL_error(L, "gfx.lights.set: follow = %d is not a game object", static_cast<int>(light.follow));
+        Lights::Set(id, light);
+        return 0;
+    }
+
+    int l_lightsGet(lua_State* L)
+    {
+        Lights::Light light;
+        if (!Lights::Get(static_cast<int>(luaL_checkinteger(L, 1)), &light))
+            return 0;
+        PushLight(L, light);
+        return 1;
+    }
+
+    // gfx.lights.flash{ ... } — то же, что add, но по умолчанию живёт полсекунды и гаснет (ttl = 0.5, fade = true)
+    int l_lightsFlash(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        Lights::Light light;
+        light.ttl = 0.5f;
+        ReadLight(L, 1, &light);
+        float probe[3];
+        if (light.follow && !Gizmo::ObjectPosition(light.follow, probe))
+            return luaL_error(L, "gfx.lights.flash: follow = %d is not a game object", static_cast<int>(light.follow));
+        int id = Lights::Add(light);
+        if (!id)
+            return luaL_error(L, "gfx.lights.flash: at most %d lights", Lights::kMaxLights);
+        lua_pushinteger(L, id);
+        return 1;
+    }
+
+    // gfx.lights.shadows([{ strength=, steps=, bias=, thickness= }]) -> текущие настройки теней (меняет только указанное)
+    int l_lightsShadows(lua_State* L)
+    {
+        Lights::Shadows s = Lights::GetShadows();
+        if (lua_istable(L, 1))
+        {
+            auto number = [&](const char* key, float* out) {
+                lua_getfield(L, 1, key);
+                if (lua_isnumber(L, -1))
+                    *out = static_cast<float>(lua_tonumber(L, -1));
+                lua_pop(L, 1);
+            };
+            float steps = static_cast<float>(s.steps);
+            number("strength", &s.strength);
+            number("steps", &steps);
+            number("bias", &s.bias);
+            number("thickness", &s.thickness);
+            s.steps = static_cast<int>(steps);
+            Lights::SetShadows(s);
+            s = Lights::GetShadows();
+        }
+        lua_newtable(L);
+        lua_pushnumber(L, s.strength);  lua_setfield(L, -2, "strength");
+        lua_pushinteger(L, s.steps);    lua_setfield(L, -2, "steps");
+        lua_pushnumber(L, s.bias);      lua_setfield(L, -2, "bias");
+        lua_pushnumber(L, s.thickness); lua_setfield(L, -2, "thickness");
+        return 1;
+    }
+
+    // gfx.lights.nearest(x, z [, radius = 30]) -> handle, distance (nil — рядом никого). Для follow = handle.
+    int l_lightsNearest(lua_State* L)
+    {
+        const float x = static_cast<float>(luaL_checknumber(L, 1));
+        const float z = static_cast<float>(luaL_checknumber(L, 2));
+        const float radius = static_cast<float>(luaL_optnumber(L, 3, 30.0));
+        uint32_t handle = 0;
+        float distance = 0;
+        if (!Gizmo::NearestObject(x, z, radius, &handle, &distance))
+            return 0;
+        lua_pushinteger(L, static_cast<int32_t>(handle));
+        lua_pushnumber(L, distance);
+        return 2;
+    }
+
+    int l_lightsRemove(lua_State* L)
+    {
+        lua_pushboolean(L, Lights::Remove(static_cast<int>(luaL_checkinteger(L, 1))));
+        return 1;
+    }
+
+    int l_lightsClear(lua_State*)
+    {
+        Lights::Clear();
+        return 0;
+    }
+
+    int l_lightsList(lua_State* L)
+    {
+        lua_newtable(L);
+        int i = 1;
+        for (const Lights::Light& l : Lights::List())
+        {
+            PushLight(L, l);
+            lua_rawseti(L, -2, i++);
+        }
+        return 1;
+    }
+
+    // gfx.lights.enabled([on]) -> включён ли проход
+    int l_lightsEnabled(lua_State* L)
+    {
+        if (!lua_isnoneornil(L, 1))
+            Lights::SetEnabled(lua_toboolean(L, 1) != 0);
+        lua_pushboolean(L, Lights::Enabled());
+        return 1;
+    }
+
+    // gfx.lights.error() -> текст ошибки, из-за которой проход выключен (nil, если всё в порядке)
+    int l_lightsError(lua_State* L)
+    {
+        std::string error = Lights::LastError();
+        if (error.empty())
+            return 0;
+        lua_pushstring(L, error.c_str());
+        return 1;
+    }
+
+    // ---------- API: gfx.gizmo (контурные фигуры поверх 3D-сцены) ----------
+
+    // Вектор из поля-таблицы: {x, y, z} или {x = , y = , z = }. false — поля нет или оно не таблица.
+    bool ReadVec3(lua_State* L, int index, const char* key, float out[3])
+    {
+        lua_getfield(L, index, key);
+        const int t = lua_gettop(L);
+        bool ok = false;
+        if (lua_istable(L, t))
+        {
+            static const char* names[3] = { "x", "y", "z" };
+            for (int i = 0; i < 3; ++i)
+            {
+                lua_rawgeti(L, t, i + 1);
+                if (!lua_isnumber(L, -1))
+                {
+                    lua_pop(L, 1);
+                    lua_getfield(L, t, names[i]);
+                }
+                if (lua_isnumber(L, -1))
+                {
+                    out[i] = static_cast<float>(lua_tonumber(L, -1));
+                    ok = true;
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_settop(L, t - 1);
+        return ok;
+    }
+
+    // Цвет из таблицы по абсолютному индексу: {r, g, b[, a]}, 0..1 или 0..255 (если что-то больше 1.5).
+    bool ReadColorValue(lua_State* L, int table, Gizmo::Color* color)
+    {
+        if (!lua_istable(L, table))
+            return false;
+        float v[4] = { color->r, color->g, color->b, color->a };
+        int n = 0;
+        for (int i = 0; i < 4; ++i)
+        {
+            lua_rawgeti(L, table, i + 1);
+            if (lua_isnumber(L, -1))
+            {
+                v[i] = static_cast<float>(lua_tonumber(L, -1));
+                n = i + 1;
+            }
+            lua_pop(L, 1);
+        }
+        if (n < 3)
+            return false;
+        float scale = (v[0] > 1.5f || v[1] > 1.5f || v[2] > 1.5f) ? 1.0f / 255.0f : 1.0f;
+        color->r = v[0] * scale;
+        color->g = v[1] * scale;
+        color->b = v[2] * scale;
+        if (n >= 4)
+            color->a = v[3] > 1.5f ? v[3] / 255.0f : v[3];
+        return true;
+    }
+
+    bool ReadColor(lua_State* L, int index, const char* key, Gizmo::Color* color)
+    {
+        lua_getfield(L, index, key);
+        bool ok = ReadColorValue(L, lua_gettop(L), color);
+        lua_pop(L, 1);
+        return ok;
+    }
+
+    // gfx.gizmo.line / arrow / circle / sphere / box / cross / text { ... } -> id
+    //   line, arrow: from = {x,y,z}, to = {x,y,z}      circle: at = , radius = , axis = "y" (нормаль; "y" — на земле)
+    //   sphere: at = , radius =                        box: min = {x,y,z}, max = {x,y,z}
+    //   cross: at = , size =                           text: at = , text = "..."
+    //   у любой: color = {r,g,b[,a]}, ttl = секунды (без него — пока не удалишь), label = "подпись"
+    int l_gizmoAdd(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        Gizmo::Shape s;
+        s.kind = static_cast<Gizmo::Kind>(lua_tointeger(L, lua_upvalueindex(1)));
+        if (!ReadVec3(L, 1, "from", s.a) && !ReadVec3(L, 1, "at", s.a) && !ReadVec3(L, 1, "min", s.a))
+            ReadVec3(L, 1, "center", s.a);
+        if (!ReadVec3(L, 1, "to", s.b))
+            ReadVec3(L, 1, "max", s.b);
+        lua_getfield(L, 1, "radius");
+        if (lua_isnumber(L, -1))
+            s.radius = static_cast<float>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "size");
+        if (lua_isnumber(L, -1))
+            s.radius = static_cast<float>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "ttl");
+        if (lua_isnumber(L, -1))
+            s.ttl = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "axis");
+        if (lua_type(L, -1) == LUA_TSTRING)
+        {
+            char a = static_cast<char>(tolower(static_cast<unsigned char>(lua_tostring(L, -1)[0])));
+            s.axis = a == 'x' ? 0 : (a == 'z' ? 2 : 1);
+        }
+        else if (lua_isnumber(L, -1))
+            s.axis = std::max(0, std::min(2, static_cast<int>(lua_tointeger(L, -1))));
+        lua_pop(L, 1);
+        ReadColor(L, 1, "color", &s.color);
+        lua_getfield(L, 1, "text");
+        if (lua_type(L, -1) != LUA_TSTRING)
+        {
+            lua_pop(L, 1);
+            lua_getfield(L, 1, "label");
+        }
+        if (lua_type(L, -1) == LUA_TSTRING)
+            s.label = lua_tostring(L, -1);
+        lua_pop(L, 1);
+
+        int id = Gizmo::Add(s);
+        if (!id)
+            return luaL_error(L, "gfx.gizmo: too many shapes (at most 2000)");
+        lua_pushinteger(L, id);
+        return 1;
+    }
+
+    int l_gizmoRemove(lua_State* L)
+    {
+        lua_pushboolean(L, Gizmo::Remove(static_cast<int>(luaL_checkinteger(L, 1))));
+        return 1;
+    }
+
+    int l_gizmoClear(lua_State*)
+    {
+        Gizmo::Clear();
+        return 0;
+    }
+
+    int l_gizmoCount(lua_State* L)
+    {
+        lua_pushinteger(L, static_cast<lua_Integer>(Gizmo::List().size()));
+        return 1;
+    }
+
+    // gfx.gizmo.layers() -> все настройки; gfx.gizmo.layers{ collision = true, range = 60 } — изменить
+    int l_gizmoLayers(lua_State* L)
+    {
+        if (lua_istable(L, 1))
+        {
+            lua_pushnil(L);
+            while (lua_next(L, 1))
+            {
+                if (lua_type(L, -2) != LUA_TSTRING)
+                    return luaL_error(L, "gfx.gizmo.layers: option names must be strings");
+                const char* name = lua_tostring(L, -2);
+                double value = lua_isboolean(L, -1) ? (lua_toboolean(L, -1) ? 1.0 : 0.0) : lua_tonumber(L, -1);
+                if (!lua_isboolean(L, -1) && !lua_isnumber(L, -1))
+                    return luaL_error(L, "gfx.gizmo.layers: '%s' must be a boolean or a number", name);
+                if (!Gizmo::SetOption(name, value))
+                {
+                    std::string known;
+                    for (const std::string& n : Gizmo::OptionNames())
+                        known += (known.empty() ? "" : ", ") + n;
+                    return luaL_error(L, "gfx.gizmo.layers: unknown option '%s' (known: %s)", name, known.c_str());
+                }
+                lua_pop(L, 1);
+            }
+            return 0;
+        }
+        lua_newtable(L);
+        for (const std::string& name : Gizmo::OptionNames())
+        {
+            double v = 0;
+            Gizmo::GetOption(name, &v);
+            if (Gizmo::OptionIsBool(name))
+                lua_pushboolean(L, v != 0.0);
+            else
+                lua_pushnumber(L, v);
+            lua_setfield(L, -2, name.c_str());
+        }
+        return 1;
+    }
+
+    // gfx.gizmo.colors{ collision = {0.2, 0.9, 1, 0.9} } — цвета слоёв; без аргумента — все цвета
+    int l_gizmoColors(lua_State* L)
+    {
+        if (lua_istable(L, 1))
+        {
+            lua_pushnil(L);
+            while (lua_next(L, 1))
+            {
+                if (lua_type(L, -2) != LUA_TSTRING || !lua_istable(L, -1))
+                    return luaL_error(L, "gfx.gizmo.colors: use name = {r, g, b[, a]}");
+                const char* name = lua_tostring(L, -2);
+                Gizmo::Color c;
+                if (!Gizmo::GetColorOption(name, &c))
+                {
+                    std::string known;
+                    for (const std::string& n : Gizmo::ColorNames())
+                        known += (known.empty() ? "" : ", ") + n;
+                    return luaL_error(L, "gfx.gizmo.colors: unknown layer '%s' (known: %s)", name, known.c_str());
+                }
+                ReadColorValue(L, lua_gettop(L), &c);
+                Gizmo::SetColorOption(name, c);
+                lua_pop(L, 1);
+            }
+            return 0;
+        }
+        lua_newtable(L);
+        for (const std::string& name : Gizmo::ColorNames())
+        {
+            Gizmo::Color c;
+            Gizmo::GetColorOption(name, &c);
+            lua_newtable(L);
+            lua_pushnumber(L, c.r); lua_rawseti(L, -2, 1);
+            lua_pushnumber(L, c.g); lua_rawseti(L, -2, 2);
+            lua_pushnumber(L, c.b); lua_rawseti(L, -2, 3);
+            lua_pushnumber(L, c.a); lua_rawseti(L, -2, 4);
+            lua_setfield(L, -2, name.c_str());
+        }
+        return 1;
+    }
+
+    // gfx.gizmo.engine{ collision = true, topology = false } — родные оверлеи движка (сетка коллизий, топология).
+    // Возвращает { present, wired, visible, collision, topology }.
+    int l_gizmoEngine(lua_State* L)
+    {
+        Gizmo::EngineViewer v = Gizmo::ViewerStatus();
+        if (lua_istable(L, 1))
+        {
+            bool collision = v.collision, topology = v.topology;
+            lua_getfield(L, 1, "collision");
+            if (lua_isboolean(L, -1))
+                collision = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            lua_getfield(L, 1, "topology");
+            if (lua_isboolean(L, -1))
+                topology = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            std::string error;
+            if (!Gizmo::SetViewer(collision, topology, &error))
+                return luaL_error(L, "gfx.gizmo.engine: %s", error.c_str());
+            v = Gizmo::ViewerStatus();
+        }
+        lua_newtable(L);
+        lua_pushboolean(L, v.present);   lua_setfield(L, -2, "present");
+        lua_pushboolean(L, v.wired);     lua_setfield(L, -2, "wired");
+        lua_pushboolean(L, v.visible);   lua_setfield(L, -2, "visible");
+        lua_pushboolean(L, v.collision); lua_setfield(L, -2, "collision");
+        lua_pushboolean(L, v.topology);  lua_setfield(L, -2, "topology");
+        return 1;
+    }
+
+    // gfx.gizmo.stats() -> { hooked, inGame, drawn, segments, truncated, objectsFound, objectsShown, refreshMs, error }
+    int l_gizmoStats(lua_State* L)
+    {
+        Gizmo::Stats s = Gizmo::GetStats();
+        lua_newtable(L);
+        lua_pushboolean(L, s.hooked);       lua_setfield(L, -2, "hooked");
+        lua_pushboolean(L, s.inGame);       lua_setfield(L, -2, "inGame");
+        lua_pushboolean(L, s.hasCamera);    lua_setfield(L, -2, "hasCamera");
+        lua_pushinteger(L, static_cast<lua_Integer>(s.drawn)); lua_setfield(L, -2, "drawn");
+        lua_pushinteger(L, s.segments);     lua_setfield(L, -2, "segments");
+        lua_pushboolean(L, s.truncated);    lua_setfield(L, -2, "truncated");
+        lua_pushinteger(L, s.objectsFound); lua_setfield(L, -2, "objectsFound");
+        lua_pushinteger(L, s.objectsShown); lua_setfield(L, -2, "objectsShown");
+        lua_pushnumber(L, s.refreshMs);     lua_setfield(L, -2, "refreshMs");
+        if (!s.error.empty())
+        {
+            lua_pushstring(L, s.error.c_str());
+            lua_setfield(L, -2, "error");
+        }
+        return 1;
+    }
+
+    // ---------- API: gfx.env (поля статических цветовых таблиц: солнце, ambient, туман, небо) ----------
+
+    // gfx.env.fields() -> { {name=, type="color"|"number"}, ... }
+    int l_envFields(lua_State* L)
+    {
+        lua_newtable(L);
+        int i = 1;
+        for (const EnvColors::Field& f : EnvColors::Fields())
+        {
+            lua_newtable(L);
+            lua_pushstring(L, f.name);                                              lua_setfield(L, -2, "name");
+            lua_pushstring(L, f.kind == EnvColors::Kind::Color ? "color" : "number"); lua_setfield(L, -2, "type");
+            lua_rawseti(L, -2, i++);
+        }
+        return 1;
+    }
+
+    // gfx.env.info() -> количество таблиц, номер текущей (-1 — нет)
+    int l_envInfo(lua_State* L)
+    {
+        lua_pushinteger(L, EnvColors::Count());
+        lua_pushinteger(L, EnvColors::Current());
+        return 2;
+    }
+
+    // gfx.env.get(поле [, таблица]) -> {r, g, b, a} для цвета, число для остального
+    int l_envGet(lua_State* L)
+    {
+        std::vector<double> value;
+        std::string error;
+        if (!EnvColors::Get(FxIndex(L, 2), luaL_checkstring(L, 1), &value, &error))
+            return luaL_error(L, "gfx.env.get: %s", error.c_str());
+        if (value.size() == 1)
+        {
+            lua_pushnumber(L, value[0]);
+            return 1;
+        }
+        lua_newtable(L);
+        for (size_t i = 0; i < value.size(); ++i)
+        {
+            lua_pushnumber(L, value[i]);
+            lua_rawseti(L, -2, static_cast<int>(i) + 1);
+        }
+        return 1;
+    }
+
+    // gfx.env.set(поле, {r, g, b[, a]} | число [, таблица])
+    int l_envSet(lua_State* L)
+    {
+        const char* name = luaL_checkstring(L, 1);
+        std::vector<double> value;
+        if (lua_istable(L, 2))
+        {
+            for (lua_Integer i = 1; i <= luaL_len(L, 2); ++i)
+            {
+                lua_rawgeti(L, 2, i);
+                value.push_back(lua_tonumber(L, -1));
+                lua_pop(L, 1);
+            }
+        }
+        else
+            value.push_back(luaL_checknumber(L, 2));
+
+        std::string error;
+        if (!EnvColors::Set(FxIndex(L, 3), name, value, &error))
+            return luaL_error(L, "gfx.env.set: %s", error.c_str());
+        return 0;
+    }
+
     // Обёртки поверх game/native на Lua (исполняются в базовом окружении каждой стороны).
     const char* kPrelude = R"lua(
 local RES = { food = 1, wood = 2, stone = 3, gold = 4, iron = 5, coal = 6 }
@@ -2056,11 +2893,13 @@ end
         SetPlain("evalBool", l_gameEvalBool);
         SetPlain("mode", l_gameMode);
         SetPlain("isAuthority", l_gameIsAuthority);
+        SetPlain("patchFailures", l_gamePatchFailures);
         if (side == Server)
         {
             SetPlain("run", l_gameRun);
             SetPlain("command", l_gameCommand);
             SetPlain("exec", l_gameExec);
+            SetPlain("execIn", l_gameExecIn);
         }
         lua_pushstring(L, SideName(side));
         lua_setfield(L, -2, "side");
@@ -2107,9 +2946,63 @@ end
             SetPlain("set", l_fxSet);
             SetPlain("apply", l_fxApply);
             lua_setfield(L, -2, "fx");
+
+            lua_newtable(L); // gfx.lights — самодельные точечные источники света
+            SetPlain("add", l_lightsAdd);
+            SetPlain("set", l_lightsSet);
+            SetPlain("get", l_lightsGet);
+            SetPlain("remove", l_lightsRemove);
+            SetPlain("flash", l_lightsFlash);
+            SetPlain("shadows", l_lightsShadows);
+            SetPlain("nearest", l_lightsNearest);
+            SetPlain("clear", l_lightsClear);
+            SetPlain("list", l_lightsList);
+            SetPlain("enabled", l_lightsEnabled);
+            SetPlain("error", l_lightsError);
+            lua_setfield(L, -2, "lights");
+
+            lua_newtable(L); // gfx.gizmo — контурные фигуры поверх 3D-сцены
+            {
+                struct KindName { const char* name; Gizmo::Kind kind; };
+                static const KindName kinds[] = { { "line", Gizmo::Kind::Line },     { "arrow", Gizmo::Kind::Arrow },
+                                                  { "circle", Gizmo::Kind::Circle }, { "sphere", Gizmo::Kind::Sphere },
+                                                  { "box", Gizmo::Kind::Box },       { "cross", Gizmo::Kind::Cross },
+                                                  { "text", Gizmo::Kind::Text } };
+                for (const KindName& k : kinds)
+                {
+                    lua_pushinteger(L, static_cast<lua_Integer>(k.kind));
+                    lua_pushcclosure(L, l_gizmoAdd, 1);
+                    lua_setfield(L, -2, k.name);
+                }
+            }
+            SetPlain("remove", l_gizmoRemove);
+            SetPlain("clear", l_gizmoClear);
+            SetPlain("count", l_gizmoCount);
+            SetPlain("layers", l_gizmoLayers);
+            SetPlain("colors", l_gizmoColors);
+            SetPlain("engine", l_gizmoEngine);
+            SetPlain("stats", l_gizmoStats);
+            lua_setfield(L, -2, "gizmo");
+
+            lua_newtable(L); // gfx.env — поля цветовых таблиц окружения (прямой доступ)
+            SetPlain("fields", l_envFields);
+            SetPlain("info", l_envInfo);
+            SetPlain("get", l_envGet);
+            SetPlain("set", l_envSet);
+            lua_setfield(L, -2, "env");
             SetPlain("capture", l_gfxCapture);
+            SetPlain("lightProbe", l_lightProbe);
+            SetPlain("viewCenter", l_viewCenter);
+            SetPlain("objectPosition", l_objectPosition);
 
             lua_setfield(L, -2, "gfx");
+
+            lua_newtable(L); // perf — замеры кадров (client-only)
+            SetPlain("now", l_perfNow);
+            SetPlain("since", l_perfSince);
+            SetPlain("info", l_perfInfo);
+            SetPlain("save", l_perfSave);
+            lua_setfield(L, -2, "perf");
 
             lua_newtable(L); // steam — Rich Presence локального игрока (client-only)
             SetPlain("available", l_steamAvailable);
@@ -2119,7 +3012,28 @@ end
             SetPlain("playedWith", l_steamPlayedWith);
             SetPlain("myId", l_steamMyId);
             lua_setfield(L, -2, "steam");
+
+            lua_newtable(L); // audio — свои звуки и музыка поверх OpenAL игры (client-only)
+            AudioApi::Fill(L);
+            lua_setfield(L, -2, "audio");
         }
+
+        lua_newtable(L); // store — файлы данных мода в modloader/data/<ns>/ (обе стороны)
+        StoreApi::Fill(L);
+        lua_setfield(L, -2, "store");
+        lua_newtable(L); // json — encode/decode Lua <-> JSON
+        StoreApi::FillJson(L);
+        lua_setfield(L, -2, "json");
+        lua_newtable(L); // bridge — почтовый ящик страница (консоль) -> мод на client
+        StoreApi::FillBridge(L);
+        lua_setfield(L, -2, "bridge");
+
+        lua_newtable(L); // hub — каталог и установка модов с GitHub (общий для обеих сторон: страницы идут через консоль)
+        HubApi::Fill(L);
+        lua_setfield(L, -2, "hub");
+        lua_newtable(L); // lobby — свой публичный сервер Cossacks 3 и подмена списка серверов игры (LOBBY.md)
+        LobbyApi::Fill(L);
+        lua_setfield(L, -2, "lobby");
 
         lua_newtable(L); // events — таймеры api-модулей (снимаются в Close)
         lua_pushinteger(L, side);
@@ -2166,6 +3080,7 @@ end
             SetPlain("container", l_uiContainer);
             SetPlain("exec", l_uiExec);
             SetPlain("sendTag", l_uiSendTag);
+            SetPlain("_rpcPush", l_uiRpcPush);
             lua_pop(L, 2);
         }
 
@@ -2250,6 +3165,8 @@ end
 
         lua_newtable(L); // mod — информация о себе и свои файлы
         SetFunc("files", l_modFiles, modIndex, side);
+        SetFunc("path", l_modPath, modIndex, side);
+        SetFunc("read", l_modRead, modIndex, side);
         lua_setfield(L, -2, "mod");
 
         lua_newtable(L); // savedata — данные мода внутри сейва игры
@@ -2401,6 +3318,12 @@ end
         mod.priority = lua_isinteger(L, -1) ? static_cast<int>(lua_tointeger(L, -1)) : 0;
         bool badPriority = !lua_isnil(L, -1) && !lua_isinteger(L, -1);
         lua_pop(L, 1);
+        if (!mod.builtin && !badPriority)
+        {
+            auto ov = LoadOrderOverrides();
+            if (auto it = ov.find(mod.id); it != ov.end())
+                mod.priority = it->second;
+        }
         lua_getfield(L, t, "requires");
         if (lua_isstring(L, -1))
             mod.dependencies.push_back(lua_tostring(L, -1));
@@ -2811,6 +3734,40 @@ void LuaHost::PollInput(bool active)
     }
 }
 
+void LuaHost::OnFrame()
+{
+    if (!L || g_baseEnvRef[Client] == LUA_NOREF)
+        return;
+    static ULONGLONG last = 0;
+    ULONGLONG now = GetTickCount64();
+    float dt = last ? static_cast<float>(now - last) / 1000.0f : 0.0f;
+    last = now;
+    // Таблицы api, которым нужен покадровый вызов (в том числе в меню): audio, cine.
+    static bool failedTable[2] = { false, false };
+    static const char* const kFrameTables[] = { "audio", "cine" };
+    int top = lua_gettop(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_baseEnvRef[Client]);
+    int env = lua_gettop(L);
+    for (int i = 0; i < 2; ++i)
+    {
+        if (failedTable[i])
+            continue;
+        lua_getfield(L, env, kFrameTables[i]);
+        if (lua_istable(L, -1))
+        {
+            lua_getfield(L, -1, "_frame");
+            if (lua_isfunction(L, -1))
+            {
+                lua_pushnumber(L, dt);
+                if (!Call(1, 0, kFrameTables[i]))
+                    failedTable[i] = true; // ошибку показали один раз; дальше не сыплем её каждый кадр
+            }
+        }
+        lua_settop(L, env);
+    }
+    lua_settop(L, top);
+}
+
 namespace
 {
     // Значение Lua -> JSON. Таблица с ключами 1..n становится массивом, остальные — объектом.
@@ -2935,6 +3892,97 @@ std::string LuaHost::EvalJson(const std::string& code, bool* ok)
     if (ok)
         *ok = true;
     return json;
+}
+
+std::string LuaHost::CallApiJson(const std::string& name, const std::string& argsJson, bool* ok)
+{
+    if (ok)
+        *ok = false;
+    if (!L)
+        return "lua is not started";
+
+    JsonLua::Json args = JsonLua::ParseSafe(argsJson.empty() ? "[]" : argsJson, 256 * 1024);
+    if (args.is_discarded())
+        return "arguments are not valid JSON (or nested deeper than 32 levels)";
+    constexpr size_t kMaxArgs = 32;
+    if (!args.is_array() || args.size() > kMaxArgs)
+        return "arguments must be a JSON array of at most 32 values";
+
+    int top = lua_gettop(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_console.env[Server].envRef);
+    lua_getfield(L, -1, "api_call"); // api/90_call.lua
+    lua_remove(L, -2);
+    if (!lua_isfunction(L, -1))
+    {
+        lua_settop(L, top);
+        return "api_call is not available";
+    }
+    lua_pushlstring(L, name.data(), name.size());
+    for (const JsonLua::Json& a : args)
+        JsonLua::ToLua(L, a);
+    if (!Call(1 + static_cast<int>(args.size()), 1, "web"))
+    {
+        lua_settop(L, top);
+        return "error while running the api call, see the log";
+    }
+    std::string json;
+    ToJson(L, -1, json, 0);
+    lua_settop(L, top);
+    if (ok)
+        *ok = true;
+    return json;
+}
+
+std::string LuaHost::RpcDispatch(const std::string& kind, const std::string& name, const std::string& argJson, bool* ok)
+{
+    if (ok)
+        *ok = false;
+    if (!L)
+        return "lua is not started";
+    JsonLua::Json arg = JsonLua::ParseSafe(argJson.empty() ? "null" : argJson, 256 * 1024);
+    if (arg.is_discarded())
+        return "payload is not valid JSON (or nested deeper than 32 levels)";
+
+    // ui.rpc живёт в клиентской таблице ui: консольное окружение держит ту же таблицу (см. Start).
+    int top = lua_gettop(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_console.env[Server].envRef);
+    lua_getfield(L, -1, "ui");
+    lua_remove(L, -2);
+    if (lua_istable(L, -1))
+    {
+        lua_getfield(L, -1, "rpc");
+        lua_remove(L, -2);
+    }
+    if (!lua_istable(L, -1))
+    {
+        lua_settop(L, top);
+        return "ui.rpc is not available";
+    }
+    lua_getfield(L, -1, "_dispatch");
+    lua_remove(L, -2);
+    if (!lua_isfunction(L, -1))
+    {
+        lua_settop(L, top);
+        return "ui.rpc._dispatch is not available";
+    }
+    lua_pushlstring(L, kind.data(), kind.size());
+    lua_pushlstring(L, name.data(), name.size());
+    JsonLua::ToLua(L, arg);
+    if (!Call(3, 2, "web"))
+    {
+        lua_settop(L, top);
+        return "error in ui.rpc, see the log";
+    }
+    bool success = lua_toboolean(L, -2) != 0;
+    std::string out;
+    if (success)
+        ToJson(L, -1, out, 0);
+    else
+        out = lua_tostring(L, -1) ? lua_tostring(L, -1) : "rpc failed";
+    lua_settop(L, top);
+    if (ok)
+        *ok = success;
+    return out;
 }
 
 void LuaHost::RunConsole(const std::string& code)

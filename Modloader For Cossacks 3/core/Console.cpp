@@ -100,9 +100,24 @@ namespace
         return true;
     }
 
+    // Проверка сетевых режимов запускает несколько экземпляров игры из одной папки: переменная окружения
+    // C3ML_INSTANCE=<имя> (только режим разработчика) даёт каждому свои журналы modloader.<имя>.log и
+    // modloader.<имя>.debug.log — иначе второй экземпляр не смог бы открыть занятые файлы.
+    std::wstring InstanceLogName(const wchar_t* name)
+    {
+        wchar_t instance[64] = {};
+        if (!Console::Dev() || !GetEnvironmentVariableW(L"C3ML_INSTANCE", instance, 64) || !instance[0])
+            return name;
+        std::wstring s = name; // "modloader.log" / "modloader.debug.log"
+        const std::wstring prefix = L"modloader.";
+        if (s.compare(0, prefix.size(), prefix) == 0)
+            s.insert(prefix.size(), std::wstring(instance) + L".");
+        return s;
+    }
+
     FILE* OpenLog(const wchar_t* name)
     {
-        return _wfsopen(ModloaderPath(name).c_str(), L"w", _SH_DENYWR); // читать журнал можно, пока игра идёт
+        return _wfsopen(ModloaderPath(InstanceLogName(name).c_str()).c_str(), L"w", _SH_DENYWR); // читать журнал можно, пока игра идёт
     }
 
     void WriteFile(const SYSTEMTIME& t, const char* tag, const char* msg)

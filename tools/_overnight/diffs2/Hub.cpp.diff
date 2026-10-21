@@ -1,0 +1,691 @@
+--- tools/_overnight/step6/core/Hub.cpp	2026-10-08 22:11:33.892326000 +0300
++++ "Modloader For Cossacks 3/core/Hub.cpp"	2026-10-08 22:17:40.154036800 +0300
+@@ -3,6 +3,7 @@
+ #include "Http.h"
+ #include "Zip.h"
+ #include "Console.h"
++#include "JsonLua.h"
+ 
+ #include <windows.h>
+ #include <wincrypt.h>
+@@ -166,7 +167,7 @@
+             std::string text;
+             if (!ReadText(p, &text))
+                 return Json();
+-            Json j = Json::parse(text, nullptr, false);
++            Json j = JsonLua::ParseSafe(text, 16u << 20);
+             return j.is_discarded() ? Json() : j;
+         }
+ 
+@@ -680,6 +681,44 @@
+             WriteText(LoaderDir() / L"modstate.txt", out);
+         }
+ 
++        // modorder.txt: строки "id=priority" — порядок загрузки, выбранный игроком в ModHub. Перекрывает priority из
++        // manifest.lua; читают LuaHost (порядок Lua-модов) и Assets (порядок замены файлов и патчей).
++        fs::path OrderFile() { return LoaderDir() / L"modorder.txt"; }
++
++        std::map<std::string, int> LoadOrderOverrides()
++        {
++            std::map<std::string, int> ov;
++            std::string text;
++            if (!ReadText(OrderFile(), &text))
++                return ov;
++            std::stringstream ss(text);
++            std::string line;
++            while (std::getline(ss, line))
++            {
++                if (!line.empty() && line.back() == '\r')
++                    line.pop_back();
++                size_t eq = line.find('=');
++                if (line.empty() || line[0] == '#' || eq == std::string::npos || eq == 0)
++                    continue;
++                ov[line.substr(0, eq)] = atoi(line.c_str() + eq + 1);
++            }
++            return ov;
++        }
++
++        bool SaveOrderOverrides(const std::map<std::string, int>& ov)
++        {
++            if (ov.empty())
++            {
++                std::error_code ec;
++                fs::remove(OrderFile(), ec);
++                return true;
++            }
++            std::string out = "# Cossacks 3 Modloader: mod load order chosen in ModHub (id=priority, smaller loads earlier).\n";
++            for (const auto& [id, pr] : ov)
++                out += id + "=" + std::to_string(pr) + "\n";
++            return WriteText(OrderFile(), out);
++        }
++
+         // ======================================================================
+         //  Манифест мода (одноразовое состояние Lua, пустое окружение, лимит инструкций)
+         // ======================================================================
+@@ -691,6 +730,7 @@
+             std::string client, server, shared, modloader, game, repo;
+             std::vector<std::string> files, requires_, tags;
+             bool enabled = true;
++            int priority = 0; // порядок загрузки из manifest.lua (целое; игрок может перекрыть его в modorder.txt)
+             std::map<std::string, bool> permissions;
+         };
+ 
+@@ -780,6 +820,10 @@
+             lua_getfield(L, t, "enabled");
+             m.enabled = lua_isnil(L, -1) || lua_toboolean(L, -1);
+             lua_pop(L, 1);
++            lua_getfield(L, t, "priority");
++            if (lua_isinteger(L, -1))
++                m.priority = static_cast<int>(lua_tointeger(L, -1));
++            lua_pop(L, 1);
+             lua_getfield(L, t, "permissions");
+             if (lua_istable(L, -1))
+             {
+@@ -1003,7 +1047,7 @@
+                 *raw = r;
+             if (!r.Ok())
+                 ThrowHttp(r, what);
+-            Json j = Json::parse(r.body, nullptr, false);
++            Json j = JsonLua::ParseSafe(r.body, 16u << 20);
+             if (j.is_discarded())
+                 throw JobError{ "BAD_RESPONSE", what + ": the answer is not valid JSON" };
+             return j;
+@@ -1178,7 +1222,7 @@
+                     idx = cached;
+                 else if (r.Ok())
+                 {
+-                    idx = Json::parse(r.body, nullptr, false);
++                    idx = JsonLua::ParseSafe(r.body, 16u << 20);
+                     if (idx.is_discarded())
+                     {
+                         idx = Json();
+@@ -1319,6 +1363,7 @@
+                 lock = LoadLock();
+             }
+             std::map<std::string, bool> state = LoadModState();
++            std::map<std::string, int> orderOv = LoadOrderOverrides();
+             Json latestAll;
+             {
+                 std::lock_guard<std::mutex> lk(g_mu);
+@@ -1355,6 +1400,10 @@
+                     o["author"] = Clip(m.author, 80);
+                     o["description"] = Clip(m.description, 400);
+                     o["multiplayer"] = m.multiplayer;
++                    o["requires"] = m.requires_;
++                    o["priority"] = m.priority;
++                    if (pass == 1 && orderOv.count(m.id))
++                        o["priorityOverride"] = orderOv[m.id];
+                     auto st = state.find(m.id);
+                     o["enabled"] = pass == 0 ? true : (st != state.end() ? st->second : m.enabled);
+                     o["source"] = pass == 0 ? "builtin" : "local";
+@@ -1748,6 +1797,538 @@
+                 });
+         }
+ 
++        // ======================================================================
++        //  Порядок загрузки и профили модов
++        // ======================================================================
++        struct ModRow
++        {
++            std::string id, folder, name, version, error;
++            fs::path dir;
++            bool builtin = false, enabled = false, parsed = false, overridden = false;
++            int basePriority = 0, priority = 0;
++            std::vector<std::string> requires_;
++        };
++
++        // Все папки builtin/ и mods/ с manifest.lua в том порядке, в котором их читает LuaHost: сначала builtin, потом
++        // mods, внутри — по имени папки. enabled — с учётом modstate.txt; priority — с учётом modorder.txt.
++        std::vector<ModRow> ScanMods()
++        {
++            std::vector<ModRow> rows;
++            std::map<std::string, bool> state = LoadModState();
++            std::map<std::string, int> ov = LoadOrderOverrides();
++            std::error_code ec;
++            for (int pass = 0; pass < 2; ++pass)
++            {
++                fs::path root = pass == 0 ? BuiltinDir() : ModsDir();
++                if (!fs::is_directory(root, ec))
++                    continue;
++                std::vector<fs::path> dirs;
++                for (const auto& e : fs::directory_iterator(root, ec))
++                    if (e.is_directory(ec) && fs::is_regular_file(e.path() / L"manifest.lua", ec))
++                        dirs.push_back(e.path());
++                std::sort(dirs.begin(), dirs.end());
++                for (const fs::path& d : dirs)
++                {
++                    Manifest m = ReadManifestFile(d);
++                    ModRow r;
++                    r.dir = d;
++                    r.folder = U8(d.filename());
++                    r.builtin = pass == 0;
++                    r.parsed = m.ok;
++                    if (!m.ok)
++                    {
++                        r.id = r.folder;
++                        r.name = r.folder;
++                        r.error = m.error;
++                        rows.push_back(std::move(r));
++                        continue;
++                    }
++                    r.id = m.id;
++                    r.name = Clip(m.name, 80);
++                    r.version = Clip(m.version, 32);
++                    r.requires_ = m.requires_;
++                    r.basePriority = r.priority = m.priority;
++                    if (!r.builtin && ov.count(r.id))
++                    {
++                        r.priority = ov[r.id];
++                        r.overridden = true;
++                    }
++                    auto st = state.find(r.id);
++                    r.enabled = r.builtin ? true : (st != state.end() ? st->second : m.enabled);
++                    for (const ModRow& other : rows)
++                        if (other.error.empty() && other.id == r.id)
++                            r.error = "duplicate id";
++                    rows.push_back(std::move(r));
++                }
++            }
++            return rows;
++        }
++
++        // Порядок загрузки Lua-модов — копия LuaHost::SortAndCheckDependencies: по priority (стабильно), мод без
++        // зависимости получает ошибку, зависимости идут раньше зависящих. Если LuaHost поменяют, менять и здесь.
++        std::vector<ModRow> OrderMods(std::vector<ModRow> rows)
++        {
++            std::stable_sort(rows.begin(), rows.end(), [](const ModRow& a, const ModRow& b) { return a.priority < b.priority; });
++            auto find = [&rows](const std::string& id) -> ModRow* {
++                for (ModRow& m : rows)
++                    if (m.error.empty() && m.id == id)
++                        return &m;
++                return nullptr;
++            };
++            for (bool changed = true; changed;)
++            {
++                changed = false;
++                for (ModRow& m : rows)
++                {
++                    if (!m.error.empty() || !m.enabled)
++                        continue;
++                    for (const std::string& id : m.requires_)
++                    {
++                        ModRow* dep = find(id);
++                        std::string why = !dep ? "is not installed" : !dep->enabled ? "is disabled" : "";
++                        if (why.empty())
++                            continue;
++                        m.error = "requires mod '" + id + "', which " + why;
++                        changed = true;
++                        break;
++                    }
++                }
++            }
++            std::vector<size_t> order;
++            std::vector<int> mark(rows.size(), 0);
++            std::function<void(size_t)> visit = [&](size_t i) {
++                if (mark[i])
++                    return;
++                mark[i] = 1;
++                for (const std::string& id : rows[i].requires_)
++                    for (size_t j = 0; j < rows.size(); ++j)
++                        if (rows[j].id == id && rows[j].error.empty())
++                            visit(j);
++                mark[i] = 2;
++                order.push_back(i);
++            };
++            for (size_t i = 0; i < rows.size(); ++i)
++                visit(i);
++            std::vector<ModRow> out;
++            out.reserve(rows.size());
++            for (size_t i : order)
++                out.push_back(std::move(rows[i]));
++            return out;
++        }
++
++        Json OrderJson()
++        {
++            std::vector<ModRow> ordered = OrderMods(ScanMods());
++            Json list = Json::array();
++            int index = 0;
++            bool anyOv = false;
++            for (const ModRow& r : ordered)
++            {
++                bool loaded = r.enabled && r.error.empty();
++                Json o = { { "id", r.id }, { "name", r.name }, { "folder", r.folder }, { "version", r.version },
++                           { "builtin", r.builtin }, { "enabled", r.enabled }, { "loaded", loaded },
++                           { "index", loaded ? index++ : -1 }, { "priority", r.priority }, { "basePriority", r.basePriority },
++                           { "overridden", r.overridden }, { "requires", r.requires_ } };
++                if (!r.error.empty())
++                    o["error"] = r.error;
++                anyOv = anyOv || r.overridden;
++                list.push_back(std::move(o));
++            }
++            return Json{ { "mods", list }, { "hasOverrides", anyOv } };
++        }
++
++        // Нужен ли перезапуск игры после смены порядка/набора: замена файлов, патчи и content.lua читаются при старте.
++        bool ModTouchesGameFiles(const fs::path& dir)
++        {
++            std::error_code ec;
++            return fs::exists(dir / L"assets", ec) || fs::exists(dir / L"patches", ec) || fs::exists(dir / L"content.lua", ec);
++        }
++
++        Json DoSetOrder(const Json& args)
++        {
++            if (!args.contains("ids") || !args["ids"].is_array() || args["ids"].size() > 256)
++                return ErrorJson("BAD_SPEC", "ids must be a list of mod ids");
++            std::vector<ModRow> rows = ScanMods();
++            std::map<std::string, int> ov;
++            std::set<std::string> seen;
++            int pos = 0;
++            for (const Json& v : args["ids"])
++            {
++                if (!v.is_string() || !ValidModId(v.get<std::string>()))
++                    return ErrorJson("BAD_SPEC", "bad mod id in the list");
++                std::string id = v.get<std::string>();
++                if (!seen.insert(id).second)
++                    continue;
++                bool known = std::any_of(rows.begin(), rows.end(), [&](const ModRow& r) { return !r.builtin && r.parsed && r.id == id; });
++                if (!known)
++                    return ErrorJson("NOT_FOUND", "mod '" + id + "' is not installed");
++                ov[id] = (++pos) * 10;
++            }
++            bool changedFiles = false;
++            std::map<std::string, int> before = LoadOrderOverrides();
++            if (before == ov)
++                return Json{ { "ok", true }, { "changed", false }, { "needsRestart", false }, { "order", OrderJson() } };
++            for (const ModRow& r : rows)
++                if (!r.builtin && r.parsed && r.enabled && ModTouchesGameFiles(r.dir))
++                    changedFiles = true;
++            if (!SaveOrderOverrides(ov))
++                return ErrorJson("IO", "cannot write modorder.txt");
++            if (changedFiles)
++            {
++                std::lock_guard<std::mutex> lock(g_mu);
++                g_restartPending = true;
++            }
++            ReloadSoon();
++            return Json{ { "ok", true }, { "changed", true }, { "needsRestart", changedFiles }, { "order", OrderJson() } };
++        }
++
++        // ---- профили: именованные наборы включённых модов (+ их порядок) в modloader/hub.profiles.json ----
++        std::mutex g_profMu;
++        constexpr size_t kMaxProfiles = 50;
++
++        fs::path ProfilesFile() { return LoaderDir() / L"hub.profiles.json"; }
++        fs::path ProfileExportDir() { return HubDir() / L"profiles"; }
++
++        Json LoadProfiles()
++        {
++            Json j = ReadJson(ProfilesFile());
++            if (!j.is_object())
++                j = Json::object();
++            if (!j.contains("profiles") || !j["profiles"].is_object())
++                j["profiles"] = Json::object();
++            if (!j.contains("active") || !j["active"].is_string())
++                j["active"] = "";
++            return j;
++        }
++
++        bool SaveProfiles(const Json& j) { return WriteText(ProfilesFile(), j.dump(2)); }
++
++        // Имя профиля: без управляющих символов и крайних пробелов, до 40 байт.
++        std::string CleanProfileName(const std::string& in)
++        {
++            std::string s;
++            for (unsigned char c : in)
++                if (c >= 0x20 && c != 0x7F && c != '"' && c != '\\')
++                    s += static_cast<char>(c);
++            size_t a = s.find_first_not_of(' ');
++            if (a == std::string::npos)
++                return "";
++            s = s.substr(a, s.find_last_not_of(' ') - a + 1);
++            return Clip(s, 40);
++        }
++
++        std::string UniqueProfileName(const Json& profiles, const std::string& want)
++        {
++            if (!profiles.contains(want))
++                return want;
++            for (int i = 2; i < 1000; ++i)
++            {
++                std::string cand = Clip(want, 34) + " (" + std::to_string(i) + ")";
++                if (!profiles.contains(cand))
++                    return cand;
++            }
++            return want;
++        }
++
++        // Снимок текущего состояния: включённые моды из mods/ (встроенные всегда включены и в профиль не входят) и,
++        // если игрок менял порядок, их порядок загрузки.
++        Json SnapshotProfile()
++        {
++            std::vector<ModRow> ordered = OrderMods(ScanMods());
++            Json mods = Json::array(), order = Json::array(), versions = Json::object();
++            bool anyOv = false;
++            for (const ModRow& r : ordered)
++            {
++                if (r.builtin || !r.parsed || !r.enabled)
++                    continue;
++                mods.push_back(r.id);
++                if (r.overridden)
++                    order.push_back(r.id); // порядок хранится только для модов, которым игрок его задал
++                versions[r.id] = r.version;
++                anyOv = anyOv || r.overridden;
++            }
++            Json p = { { "mods", mods }, { "versions", versions } };
++            if (anyOv)
++                p["order"] = order;
++            return p;
++        }
++
++        Json ProfileListJson(const Json& store)
++        {
++            std::vector<ModRow> rows = ScanMods();
++            std::set<std::string> installed;
++            for (const ModRow& r : rows)
++                if (!r.builtin && r.parsed)
++                    installed.insert(r.id);
++            Json list = Json::array();
++            for (auto it = store["profiles"].begin(); it != store["profiles"].end(); ++it)
++            {
++                const Json& p = it.value();
++                Json mods = Json::array(), missing = Json::array();
++                if (p.is_object() && p.contains("mods") && p["mods"].is_array())
++                    for (const Json& v : p["mods"])
++                        if (v.is_string())
++                        {
++                            mods.push_back(v);
++                            if (!installed.count(v.get<std::string>()))
++                                missing.push_back(v);
++                        }
++                list.push_back(Json{ { "name", it.key() }, { "mods", mods }, { "count", mods.size() }, { "missing", missing },
++                                     { "hasOrder", p.is_object() && p.contains("order") && p["order"].is_array() },
++                                     { "created", Str(p, "created") }, { "updated", Str(p, "updated") } });
++            }
++            return Json{ { "profiles", list }, { "active", Str(store, "active") } };
++        }
++
++        Json DoProfileSave(const Json& args)
++        {
++            std::string name = CleanProfileName(Str(args, "name"));
++            if (name.empty())
++                return ErrorJson("BAD_SPEC", "the profile needs a name");
++            std::lock_guard<std::mutex> lock(g_profMu);
++            Json store = LoadProfiles();
++            if (!store["profiles"].contains(name) && store["profiles"].size() >= kMaxProfiles)
++                return ErrorJson("CONFLICT", "too many profiles (limit " + std::to_string(kMaxProfiles) + ")");
++            Json p = SnapshotProfile();
++            std::string now = NowIso();
++            p["created"] = store["profiles"].contains(name) ? Str(store["profiles"][name], "created", now) : now;
++            p["updated"] = now;
++            store["profiles"][name] = p;
++            store["active"] = name;
++            if (!SaveProfiles(store))
++                return ErrorJson("IO", "cannot write hub.profiles.json");
++            Json out = ProfileListJson(store);
++            out["ok"] = true;
++            out["name"] = name;
++            return out;
++        }
++
++        Json DoProfileApply(const Json& args)
++        {
++            if (g_env.inGame && g_env.inGame())
++                return ErrorJson("IN_GAME", "profiles can be switched only from the main menu, not during a match");
++            std::string name = Str(args, "name");
++            std::lock_guard<std::mutex> lock(g_profMu);
++            Json store = LoadProfiles();
++            if (!store["profiles"].contains(name) || !store["profiles"][name].is_object())
++                return ErrorJson("NOT_FOUND", "no such profile");
++            const Json& prof = store["profiles"][name];
++            std::set<std::string> want;
++            if (prof.contains("mods") && prof["mods"].is_array())
++                for (const Json& v : prof["mods"])
++                    if (v.is_string() && ValidModId(v.get<std::string>()))
++                        want.insert(v.get<std::string>());
++
++            std::vector<ModRow> rows = ScanMods();
++            std::set<std::string> installed, builtinIds;
++            for (const ModRow& r : rows)
++            {
++                if (r.builtin)
++                    builtinIds.insert(r.id);
++                else if (r.parsed)
++                    installed.insert(r.id);
++            }
++            Json enabledNow = Json::array(), disabledNow = Json::array(), missing = Json::array(), warnings = Json::array();
++            bool changed = false, filesTouched = false;
++            std::set<std::string> done;
++            for (const ModRow& r : rows)
++            {
++                if (r.builtin || !r.parsed || !done.insert(r.id).second)
++                    continue;
++                bool on = want.count(r.id) > 0;
++                if (on != r.enabled)
++                {
++                    EditModState(r.id, on ? 1 : 0);
++                    changed = true;
++                    filesTouched = filesTouched || ModTouchesGameFiles(r.dir);
++                    (on ? enabledNow : disabledNow).push_back(r.id);
++                }
++            }
++            for (const std::string& id : want)
++                if (!installed.count(id))
++                    missing.push_back(id);
++            // порядок: профиль с порядком задаёт его, профиль без порядка возвращает порядок из манифестов
++            std::map<std::string, int> ov;
++            if (prof.contains("order") && prof["order"].is_array())
++            {
++                int pos = 0;
++                for (const Json& v : prof["order"])
++                    if (v.is_string() && installed.count(v.get<std::string>()) && !ov.count(v.get<std::string>()))
++                        ov[v.get<std::string>()] = (++pos) * 10;
++            }
++            if (ov != LoadOrderOverrides())
++            {
++                SaveOrderOverrides(ov);
++                changed = true;
++                for (const ModRow& r : rows)
++                    if (!r.builtin && r.parsed && want.count(r.id) && ModTouchesGameFiles(r.dir))
++                        filesTouched = true;
++            }
++            // зависимости, которых не хватит: их мод не загрузится
++            for (const ModRow& r : rows)
++                if (!r.builtin && r.parsed && want.count(r.id) && installed.count(r.id))
++                    for (const std::string& dep : r.requires_)
++                        if (!want.count(dep) && !builtinIds.count(dep))
++                            warnings.push_back(Json{ { "id", r.id }, { "requires", dep } });
++            store["active"] = name;
++            SaveProfiles(store);
++            if (filesTouched)
++            {
++                std::lock_guard<std::mutex> l2(g_mu);
++                g_restartPending = true;
++            }
++            if (changed)
++                ReloadSoon();
++            return Json{ { "ok", true }, { "name", name }, { "changed", changed }, { "enabled", enabledNow }, { "disabled", disabledNow },
++                         { "missing", missing }, { "warnings", warnings }, { "needsRestart", filesTouched } };
++        }
++
++        Json DoProfileDelete(const Json& args)
++        {
++            std::string name = Str(args, "name");
++            std::lock_guard<std::mutex> lock(g_profMu);
++            Json store = LoadProfiles();
++            if (!store["profiles"].contains(name))
++                return ErrorJson("NOT_FOUND", "no such profile");
++            store["profiles"].erase(name);
++            if (Str(store, "active") == name)
++                store["active"] = "";
++            SaveProfiles(store);
++            Json out = ProfileListJson(store);
++            out["ok"] = true;
++            return out;
++        }
++
++        Json DoProfileRename(const Json& args)
++        {
++            std::string from = Str(args, "name"), to = CleanProfileName(Str(args, "newName"));
++            if (to.empty())
++                return ErrorJson("BAD_SPEC", "the profile needs a name");
++            std::lock_guard<std::mutex> lock(g_profMu);
++            Json store = LoadProfiles();
++            if (!store["profiles"].contains(from))
++                return ErrorJson("NOT_FOUND", "no such profile");
++            if (from != to && store["profiles"].contains(to))
++                return ErrorJson("CONFLICT", "a profile with this name already exists");
++            Json p = store["profiles"][from];
++            store["profiles"].erase(from);
++            store["profiles"][to] = p;
++            if (Str(store, "active") == from)
++                store["active"] = to;
++            SaveProfiles(store);
++            Json out = ProfileListJson(store);
++            out["ok"] = true;
++            return out;
++        }
++
++        // Имя файла для экспорта: латиница, цифры, _ и -, остальное — «_».
++        std::string SafeFileStem(const std::string& name)
++        {
++            std::string s;
++            for (unsigned char c : name)
++                s += (isalnum(c) && c < 0x80) || c == '-' || c == '_' ? static_cast<char>(c) : '_';
++            return s.empty() || s.find_first_not_of('_') == std::string::npos ? std::string("profile") : Clip(s, 40);
++        }
++
++        Json DoProfileExport(const Json& args)
++        {
++            std::string name = Str(args, "name");
++            std::lock_guard<std::mutex> lock(g_profMu);
++            Json store = LoadProfiles();
++            if (!store["profiles"].contains(name) || !store["profiles"][name].is_object())
++                return ErrorJson("NOT_FOUND", "no such profile");
++            const Json& p = store["profiles"][name];
++            Json doc = { { "format", "c3-modhub-profile" }, { "version", 1 }, { "name", name }, { "exported", NowIso() },
++                         { "modloader", kModloaderVersion },
++                         { "mods", p.contains("mods") ? p["mods"] : Json::array() },
++                         { "versions", p.contains("versions") ? p["versions"] : Json::object() } };
++            if (p.contains("order"))
++                doc["order"] = p["order"];
++            std::string text = doc.dump(2);
++            fs::path file = ProfileExportDir() / FromU8(SafeFileStem(name) + ".c3profile.json");
++            if (!WriteText(file, text))
++                return ErrorJson("IO", "cannot write the profile file");
++            return Json{ { "ok", true }, { "file", U8(file) }, { "dir", U8(ProfileExportDir()) }, { "text", text } };
++        }
++
++        Json DoProfileFiles()
++        {
++            Json files = Json::array();
++            std::error_code ec;
++            if (fs::is_directory(ProfileExportDir(), ec))
++                for (const auto& e : fs::directory_iterator(ProfileExportDir(), ec))
++                    if (e.is_regular_file(ec) && e.path().extension() == L".json")
++                        files.push_back(U8(e.path().filename()));
++            return Json{ { "files", files }, { "dir", U8(ProfileExportDir()) } };
++        }
++
++        // Импорт только читает и проверяет: ничего не включает и не скачивает. Чужие id, которых нет у игрока, попадут в
++        // «missing» — установить их можно из каталога.
++        Json DoProfileImport(const Json& args)
++        {
++            std::string text = Str(args, "text");
++            std::string file = Str(args, "file");
++            if (!file.empty())
++            {
++                if (file.find_first_of("/\\:") != std::string::npos || file.find("..") != std::string::npos)
++                    return ErrorJson("BAD_SPEC", "the file must be in the profiles folder");
++                if (!ReadText(ProfileExportDir() / FromU8(file), &text))
++                    return ErrorJson("NOT_FOUND", "no such file in the profiles folder");
++            }
++            if (text.empty() || text.size() > 262144)
++                return ErrorJson("BAD_SPEC", "the profile text is empty or too big");
++            if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF)
++                text.erase(0, 3);
++            Json doc = JsonLua::ParseSafe(text, 262144);
++            if (doc.is_discarded() || !doc.is_object() || Str(doc, "format") != "c3-modhub-profile" || Int(doc, "version") != 1)
++                return ErrorJson("BAD_SPEC", "this is not a ModHub profile");
++            if (!doc.contains("mods") || !doc["mods"].is_array() || doc["mods"].size() > 256)
++                return ErrorJson("BAD_SPEC", "the profile has no valid mod list");
++            Json mods = Json::array(), order = Json::array(), versions = Json::object();
++            std::set<std::string> seen;
++            int skipped = 0;
++            for (const Json& v : doc["mods"])
++            {
++                if (v.is_string() && ValidModId(v.get<std::string>()) && seen.insert(v.get<std::string>()).second)
++                    mods.push_back(v);
++                else
++                    ++skipped;
++            }
++            if (doc.contains("order") && doc["order"].is_array())
++                for (const Json& v : doc["order"])
++                    if (v.is_string() && seen.count(v.get<std::string>()))
++                        order.push_back(v);
++            if (doc.contains("versions") && doc["versions"].is_object())
++                for (auto it = doc["versions"].begin(); it != doc["versions"].end(); ++it)
++                    if (seen.count(it.key()) && it.value().is_string())
++                        versions[it.key()] = Clip(it.value().get<std::string>(), 32);
++            std::string name = CleanProfileName(Str(args, "name"));
++            if (name.empty())
++                name = CleanProfileName(Str(doc, "name"));
++            if (name.empty())
++                name = "Imported";
++            std::lock_guard<std::mutex> lock(g_profMu);
++            Json store = LoadProfiles();
++            if (store["profiles"].size() >= kMaxProfiles)
++                return ErrorJson("CONFLICT", "too many profiles (limit " + std::to_string(kMaxProfiles) + ")");
++            name = UniqueProfileName(store["profiles"], name);
++            std::string now = NowIso();
++            Json p = { { "mods", mods }, { "versions", versions }, { "created", now }, { "updated", now } };
++            if (!order.empty())
++                p["order"] = order;
++            store["profiles"][name] = p;
++            if (!SaveProfiles(store))
++                return ErrorJson("IO", "cannot write hub.profiles.json");
++            Json out = ProfileListJson(store);
++            out["ok"] = true;
++            out["name"] = name;
++            out["skipped"] = skipped;
++            for (const Json& pr : out["profiles"])
++                if (Str(pr, "name") == name)
++                    out["missing"] = pr["missing"];
++            return out;
++        }
++
+         Json DoCommit(JobCtx& ctx, const std::string& token, bool force)
+         {
+             if (g_env.inGame && g_env.inGame())
+@@ -2243,6 +2824,31 @@
+                 ReloadSoon();
+                 return Json{ { "ok", true } };
+             }
++            if (method == "order")
++                return OrderJson();
++            if (method == "setOrder")
++                return DoSetOrder(args);
++            if (method == "resetOrder")
++                return DoSetOrder(Json{ { "ids", Json::array() } });
++            if (method == "profiles")
++            {
++                std::lock_guard<std::mutex> lock(g_profMu);
++                return ProfileListJson(LoadProfiles());
++            }
++            if (method == "profileSave")
++                return DoProfileSave(args);
++            if (method == "profileApply")
++                return DoProfileApply(args);
++            if (method == "profileDelete")
++                return DoProfileDelete(args);
++            if (method == "profileRename")
++                return DoProfileRename(args);
++            if (method == "profileExport")
++                return DoProfileExport(args);
++            if (method == "profileImport")
++                return DoProfileImport(args);
++            if (method == "profileFiles")
++                return DoProfileFiles();
+             if (method == "job")
+             {
+                 std::lock_guard<std::mutex> lock(g_mu);

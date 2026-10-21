@@ -1,0 +1,377 @@
+--- step3/core/WebUi.cpp	2026-10-08 21:44:03.922015700 +0300
++++ "../../Modloader For Cossacks 3/core/WebUi.cpp"	2026-10-08 21:50:49.620548600 +0300
+@@ -3,6 +3,7 @@
+ #include "WebUi.h"
+ #include "Console.h"
+ #include "Hooks.h"
++#include "JsonLua.h"
+ #include "LuaHost.h"
+ #include "ScriptRunner.h"
+ #include "Ui.h"
+@@ -11,6 +12,7 @@
+ #include <atomic>
+ #include <filesystem>
+ #include <mutex>
++#include <set>
+ #include <vector>
+ 
+ #include <windowsx.h>
+@@ -98,7 +100,6 @@
+     CefRefPtr<CefMessageRouterBrowserSide> g_router;
+     std::atomic<bool> g_pageReady{ false }; // страница догрузилась, в неё можно выполнять код
+     DWORD g_cefThread = 0;                  // поток, в котором подняли CEF: только он вправе его дёргать
+-    bool g_localPage = true; // страница загружена с диска — ей можно доверять Lua
+ 
+     // Код, который получает страница: обёртка над cefQuery с промисами.
+     constexpr char kBridgeJs[] = R"js(
+@@ -138,13 +139,18 @@
+   tag(state, value) { return this.send('tag ' + state + ' ' + value); },
+   // Запустить состояние интерфейса игры: game.exec('ShowSettings')
+   exec(state) { return this.send('exec ' + state); },
+-  // Выполнить код мода: game.lua('print(gfx.presets())')
++  // Произвольный Lua: game.lua('print(gfx.presets())'). РАЗРЕШЁН ТОЛЬКО встроенным страницам модлоадера
++  // (modloader/builtin) в режиме разработчика (dev.txt) — это консоль инспектора. Остальным модлоадер
++  // отвечает отказом. Мод, которому нужна логика в Lua, регистрирует метод через ui.rpc (api/79_uirpc.lua).
+   lua(code) { return this.send('lua ' + code); },
++  // Литерал Lua из значения JS — помощник для game.lua в режиме разработчика.
++  toLua,
+   log(text) { return this.send('log ' + text); },
+   // Библиотека api модлоадера: game.api('saves.list'), game.api('profile.set', 'sndmaster', 0.5).
+-  // Аргументы уходят в Lua как есть, ответ возвращается объектом.
++  // Аргументы уходят JSON-ом (не кодом), вызываются только функции из белого списка (core/WebUi.cpp,
++  // kPageApi), ответ возвращается объектом.
+   async api(name, ...args) {
+-    const text = await this.lua('api_call(' + [name, ...args].map(toLua).join(', ') + ')');
++    const text = await this.send('api ' + JSON.stringify({ n: String(name), a: args }));
+     return JSON.parse(text);
+   },
+   // Имена файлов в папке рядом со страницей: game.files('../LoadScreen')
+@@ -157,9 +163,198 @@
+   keyboard(on) { return this.send('keyboard ' + (on ? '1' : '0')); },
+   // Убрать страницу с экрана и вернуть управление игре.
+   close() { return this.send('close'); },
++
++  // ui.rpc (api/83_uirpc.lua): методы и события между страницей и Lua мода. По проводу ходят имя и JSON.
++  //   const r = await game.rpc('my_mod.getInfo', { id: 5 });   метод, зарегистрированный ui.rpc.handle
++  //   game.emit('my_mod.clicked', { x: 1 });                   событие для ui.rpc.on
++  //   game.on('my_mod.update', (data) => { ... });             события из ui.rpc.emit
++  //   game.expose('my_mod.pageMethod', async (args) => ...);   метод страницы для ui.rpc.call
++  async rpc(name, args) {
++    const text = await this.send('rpc ' + JSON.stringify({ m: String(name), a: args === undefined ? null : args }));
++    return JSON.parse(text);
++  },
++  emit(name, data) {
++    return this.send('emit ' + JSON.stringify({ m: String(name), a: data === undefined ? null : data }));
++  },
++  on(name, fn) { (this._listeners[name] = this._listeners[name] || []).push(fn); },
++  off(name, fn) {
++    const list = this._listeners[name];
++    if (list) this._listeners[name] = fn ? list.filter((f) => f !== fn) : [];
++  },
++  expose(name, fn) { this._exposed[name] = fn; },
++  _listeners: {},
++  _exposed: {},
++  // Сюда модлоадер доставляет сообщения Lua (WebUi::PushRpc).
++  _rpc(msg) {
++    if (msg.t === 'event') {
++      for (const fn of (this._listeners[msg.n] || []).slice()) {
++        try { fn(msg.d); } catch (e) { console.error('game.on(' + msg.n + ')', e); }
++      }
++    } else if (msg.t === 'call') {
++      const reply = (body) => this.send('rpcreply ' + JSON.stringify(Object.assign({ id: msg.id }, body)));
++      Promise.resolve()
++        .then(() => {
++          const fn = this._exposed[msg.n];
++          if (!fn) throw new Error('no such page method: ' + msg.n);
++          return fn(msg.d);
++        })
++        .then((v) => reply({ ok: true, v: v === undefined ? null : v }),
++              (e) => reply({ ok: false, e: String((e && e.message) || e) }))
++        .catch(() => {});
++    }
++  },
+ };
+ )js";
+ 
++
++    // ---------- кому что можно ----------
++    //
++    // Страница CEF — это чужой код (HTML мода, а то и страница из сети) рядом с игрой. Раньше любая страница с
++    // диска могла отправить команду "lua <код>" и исполнить произвольный Lua с полными правами консоли
++    // (game.exec, native.*, mem.*, os...). Теперь у страницы есть только то, что ей явно выдано:
++    //
++    //   Remote  — не file://: ничего, кроме log/close/keyboard;
++    //   Mod     — страница мода с диска: tag/exec/files, rpc (api/79_uirpc.lua) и api-функции из kPageApi;
++    //   Builtin — страница из modloader/builtin или modloader/web: то же + hub.*; а в режиме разработчика
++    //             (dev.txt) ещё и любые api-функции и произвольный Lua (консоль инспектора).
++    //
++    // Доверие считается по адресу КАДРА, приславшего запрос, а не по главной странице: iframe с чужого
++    // адреса внутри локальной страницы получает Remote.
++    enum class Trust { Remote, Mod, Builtin };
++
++    std::string PercentDecode(const std::string& s)
++    {
++        std::string out;
++        for (size_t i = 0; i < s.size(); ++i)
++        {
++            if (s[i] == '%' && i + 2 < s.size())
++            {
++                out += static_cast<char>(strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
++                i += 2;
++            }
++            else
++                out += s[i];
++        }
++        return out;
++    }
++
++    std::string LowerPath(std::string s)
++    {
++        for (char& c : s)
++        {
++            c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
++            if (c == '/')
++                c = '\\';
++        }
++        return s;
++    }
++
++    bool UnderDir(const std::string& lowPath, const fs::path& dir)
++    {
++        std::error_code ec;
++        std::string root = LowerPath(fs::weakly_canonical(dir, ec).string());
++        if (root.empty())
++            return false;
++        if (root.back() != '\\')
++            root += '\\';
++        return lowPath.rfind(root, 0) == 0;
++    }
++
++    Trust TrustOf(const std::string& url)
++    {
++        static const std::string prefix = "file:///";
++        if (url.rfind(prefix, 0) != 0)
++            return Trust::Remote;
++        std::string path = url.substr(prefix.size());
++        path = path.substr(0, path.find_first_of("?#"));
++        std::error_code ec;
++        std::string low = LowerPath(fs::weakly_canonical(fs::path(PercentDecode(path)), ec).string());
++        if (low.empty())
++            return Trust::Remote;
++        if (UnderDir(low, ModloaderDir() / L"builtin") || UnderDir(low, ModloaderDir() / L"web"))
++            return Trust::Builtin;
++        return Trust::Mod;
++    }
++
++    // api-функции, которые может звать любая локальная страница: чтение состояния, камера, сохранения,
++    // настройки профиля. Ничего, что исполняет код или меняет правила партии (game.*, native.*, mem.*, world.spawn,
++    // orders.*, buildings.produce...) — такое мод делает в своём Lua, а странице отдаёт через ui.rpc.
++    const char* const kPageApi[] = {
++        "profile.get", "profile.all", "profile.set", "profile.save", "options.get", "options.set",
++        "saves.list", "saves.load", "saves.delete", "saves.replays.list", "saves.replays.load",
++        "players.list", "players.me", "players.resources", "map.info", "map.settings",
++        "state.get", "state.read", "state.list", "state.type", // только чтение; state.set со страницы нельзя
++        "buildings.list", "buildings.selected", "buildings.info", "buildings.canPlace",
++        "camera.pos", "camera.gamePos", "camera.target", "camera.position", "camera.moveTo", "camera.stop",
++        "camera.follow", "camera.followed", "camera.limits", "camera.getLimits", "camera.height",
++        "world.cursor", "world.pos",
++        "minimap.isVisible", "minimap.textureSize", "minimap.pos", "minimap.zoom", "minimap.getZoom", "minimap.frustum",
++        "minimap.count",
++        "bridge.post", // канал страница -> client.lua мода (bridge.poll на стороне Lua)
++    };
++
++    // Имя api-функции: идентификаторы через точку. Всё остальное (пробелы, скобки, "..", "[") — отказ.
++    bool IsApiName(const std::string& name)
++    {
++        if (name.empty() || name.size() > 96)
++            return false;
++        bool segmentStart = true;
++        for (char c : name)
++        {
++            if (c == '.')
++            {
++                if (segmentStart)
++                    return false;
++                segmentStart = true;
++                continue;
++            }
++            bool ok = isalnum(static_cast<unsigned char>(c)) || c == '_';
++            if (!ok || (segmentStart && isdigit(static_cast<unsigned char>(c))))
++                return false;
++            segmentStart = false;
++        }
++        return !segmentStart;
++    }
++
++    // Имя метода/события ui.rpc: буквы, цифры, _ . : - до 64 знаков (то же проверяет api/83_uirpc.lua).
++    bool IsRpcName(const std::string& name)
++    {
++        if (name.empty() || name.size() > 64)
++            return false;
++        for (unsigned char c : name)
++            if (!(isalnum(c) && c < 0x80) && c != '_' && c != '.' && c != ':' && c != '-')
++                return false;
++        return true;
++    }
++
++    bool ApiAllowed(const std::string& name, Trust trust)
++    {
++        if (trust == Trust::Remote || !IsApiName(name))
++            return false;
++        for (const char* allowed : kPageApi)
++            if (name == allowed)
++                return true;
++        if (trust == Trust::Builtin)
++        {
++            if (name.rfind("hub.", 0) == 0) // ModHub
++                return true;
++            if (Console::Dev()) // инспектор: «модуль.функция» любого модуля api
++                return true;
++        }
++        return false;
++    }
++
++    // Отказ пишем в лог один раз на (страница, команда): страница в цикле не должна забить журнал.
++    void LogDenied(const std::string& url, const std::string& what)
++    {
++        static std::mutex mutex;
++        static std::set<std::string> seen;
++        std::lock_guard lock(mutex);
++        if (seen.insert(url + "|" + what).second)
++            LOG_WARN("[web] denied for page %s: %s (pages get a fixed list of calls — see core/WebUi.cpp; "
++                     "for your own logic use ui.rpc)", url.c_str(), what.c_str());
++    }
++
+     // "tag EventMainMenu 101" -> ("tag", "EventMainMenu 101")
+     std::pair<std::string, std::string> SplitCommand(const std::string& request)
+     {
+@@ -208,6 +403,15 @@
+                      bool, CefRefPtr<Callback> callback) override
+         {
+             auto [cmd, arg] = SplitCommand(request.ToString());
++            const std::string frameUrl = frame->GetURL().ToString();
++            const Trust trust = TrustOf(frameUrl);
++
++            // Страница из сети (или iframe с чужого адреса) управлять игрой не может.
++            if (trust == Trust::Remote && cmd != "log" && cmd != "close" && cmd != "keyboard")
++            {
++                LogDenied(frameUrl, cmd);
++                return callback->Failure(2, cmd + " is only allowed for local pages"), true;
++            }
+ 
+             // Состояния игры трогаем в её потоке, а не в потоке браузера.
+             if (cmd == "tag")
+@@ -224,12 +428,86 @@
+                 std::string state = arg;
+                 ScriptRunner::RunOnGameThread([state] { Ui::ExecuteState(state); });
+             }
++            else if (cmd == "api")
++            {
++                // game.api(name, ...args): имя из белого списка, аргументы — JSON, а не код.
++                JsonLua::Json req = JsonLua::Json::parse(arg, nullptr, false);
++                if (!req.is_object() || !req.contains("n") || !req["n"].is_string() || !req.contains("a"))
++                    return callback->Failure(1, "expected: api {\"n\": name, \"a\": [args]}"), true;
++                std::string name = req["n"].get<std::string>();
++                if (!ApiAllowed(name, trust))
++                {
++                    LogDenied(frameUrl, "api " + name.substr(0, 60));
++                    return callback->Failure(2, "api '" + name.substr(0, 60) + "' is not allowed for this page"), true;
++                }
++                std::string args = req["a"].dump();
++                ScriptRunner::RunOnGameThread([name, args, callback] {
++                    bool ok = false;
++                    std::string value = LuaHost::CallApiJson(name, args, &ok);
++                    std::lock_guard lock(g_answerMutex);
++                    g_answers.push_back({ callback, value, ok });
++                });
++                return true; // ответим, когда игра посчитает
++            }
++            else if (cmd == "rpc" || cmd == "emit" || cmd == "rpcreply")
++            {
++                // ui.rpc: странице доступно только то, что мод зарегистрировал в Lua (api/83_uirpc.lua).
++                // Из запроса берётся имя и JSON-данные — как код они нигде не исполняются.
++                constexpr size_t kMaxRpc = 256 * 1024;
++                if (arg.size() > kMaxRpc)
++                    return callback->Failure(4, "rpc message is too large (max 256 KB)"), true;
++                JsonLua::Json req = JsonLua::Json::parse(arg, nullptr, false);
++                if (!req.is_object())
++                    return callback->Failure(1, "expected a JSON object"), true;
++                std::string kind, name, payload;
++                if (cmd == "rpcreply")
++                {
++                    kind = "reply";
++                    name = "";
++                    payload = req.dump();
++                }
++                else
++                {
++                    if (!req.contains("m") || !req["m"].is_string())
++                        return callback->Failure(1, "expected {\"m\": name, \"a\": data}"), true;
++                    name = req["m"].get<std::string>();
++                    if (!IsRpcName(name))
++                        return callback->Failure(1, "bad rpc name"), true;
++                    kind = cmd == "rpc" ? "call" : "event";
++                    payload = req.contains("a") ? req["a"].dump() : "null";
++                }
++                if (cmd == "rpcreply")
++                {
++                    ScriptRunner::RunOnGameThread([kind, name, payload] {
++                        bool ok = false;
++                        std::string result = LuaHost::RpcDispatch(kind, name, payload, &ok);
++                        if (!ok)
++                            LOG_WARN("[web] rpc reply: %s", result.c_str());
++                    });
++                    callback->Success("ok");
++                    return true;
++                }
++                ScriptRunner::RunOnGameThread([kind, name, payload, callback] {
++                    bool ok = false;
++                    std::string value = LuaHost::RpcDispatch(kind, name, payload, &ok);
++                    if (!ok)
++                        LOG_WARN("[web] rpc %s '%s': %s", kind.c_str(), name.c_str(), value.c_str());
++                    std::lock_guard lock(g_answerMutex);
++                    g_answers.push_back({ callback, ok ? (value.empty() ? "null" : value) : value, ok });
++                });
++                return true; // ответим, когда Lua посчитает
++            }
+             else if (cmd == "lua")
+             {
+-                // Код мода — только со страниц с диска: у Lua полные права, и пускать туда
+-                // произвольный сайт нельзя.
+-                if (!g_localPage)
+-                    return callback->Failure(2, "lua is only allowed for local pages"), true;
++                // Произвольный Lua — только встроенным страницам модлоадера и только в режиме разработчика
++                // (консоль инспектора). Страницы модов этого не получают: у Lua полные права, и текст, который
++                // страница показывает (чат, описание мода, ответ сервера), не должен превращаться в код.
++                if (trust != Trust::Builtin || !Console::Dev())
++                {
++                    LogDenied(frameUrl, "lua " + arg.substr(0, 60));
++                    return callback->Failure(2, "arbitrary Lua is not allowed for pages (use game.api with an allowed name, "
++                                                "or register a method with ui.rpc)"), true;
++                }
+                 std::string code = arg;
+                 ScriptRunner::RunOnGameThread([code, callback] {
+                     bool ok = false;
+@@ -322,7 +600,6 @@
+             if (!frame->IsMain())
+                 return;
+             std::string url = frame->GetURL().ToString();
+-            g_localPage = url.rfind("file://", 0) == 0;
+             LOG_INFO("[web] loaded (%d) %s", status, url.c_str());
+             frame->ExecuteJavaScript(kBridgeJs, url, 0); // window.game появляется здесь
+             g_pageReady = true;
+@@ -810,6 +1087,14 @@
+     g_pendingEval.push_back(javascript);
+ }
+ 
++bool WebUi::PushRpc(const std::string& json)
++{
++    if (!IsOpen())
++        return false;
++    RequestEval("window.game&&window.game._rpc&&window.game._rpc(" + json + ");");
++    return true;
++}
++
+ void WebUi::SetKeyboard(bool on)
+ {
+     g_keyboard = on;

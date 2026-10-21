@@ -49,10 +49,27 @@ def read_oss(path):
     for _ in range(n_verts):
         n = struct.unpack_from("<i", d, o)[0]; o += 4
         weights.append([struct.unpack_from("<if", d, o + 8 * k) for k in range(n)]); o += 8 * n
-    frames = [[struct.unpack_from("<7f", d, o + 28 * (f * n_bones + b)) for b in range(n_bones)] for f in range(n_frames)]
+    # Кадры в файле лежат ПО КОСТЯМ: запись (кость, кадр) — по индексу кость * n_frames + кадр (MODEL_FORMATS.md §2).
+    # Наружу отдаём frames[кадр][кость]. (Раньше читалось «по кадрам» — это перемешивало данные родных моделей.)
+    frames = [[struct.unpack_from("<7f", d, o + 28 * (b * n_frames + f)) for b in range(n_bones)] for f in range(n_frames)]
     o += 28 * n_frames * n_bones
     return {"n_frames": n_frames, "fps": fps, "n_bones": n_bones, "pos": pos, "tris": tris, "uv": uv,
             "tri_uv": tri_uv, "weights": weights, "frames": frames, "unparsed": len(d) - o}
+
+
+def frame0_identity(path):
+    """Раскладка кадров в .oss — по чему её узнать, не доверяя нашему же коду: кадр 0 — «поза привязки», у родных моделей
+    это единичные матрицы у ВСЕХ костей. Возвращает (по костям, по кадрам): верно ли это при чтении записей как
+    «кость * n_frames + кадр» и как «кадр * n_bones + кость». У родных моделей с 2+ костями верно только первое
+    (153 из 153; второе — у 35), см. MODEL_FORMATS.md §2. У модели с одной костью обе раскладки совпадают."""
+    d = open(path, "rb").read()
+    nf, _fps, nb, _nv, _nt, _nu = struct.unpack_from("<6i", d, 0)
+    raw = struct.unpack_from("<%df" % (nf * nb * 7), d, len(d) - nf * nb * 28)
+
+    def ident(i):
+        r = raw[i * 7:i * 7 + 7]
+        return all(abs(x) < 1e-4 for x in r[:6]) and abs(abs(r[6]) - 1) < 1e-4
+    return all(ident(b * nf) for b in range(nb)), all(ident(b) for b in range(nb))
 
 
 def read_aaf(path):

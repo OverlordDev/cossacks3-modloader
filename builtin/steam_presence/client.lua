@@ -12,10 +12,31 @@ local function safe(fn, ...)
     return nil
 end
 
+-- Статусы на языке игры (module locale, api/86_locale.lua): ru / en / uk. Язык берётся из профиля игры; если
+-- locale недоступен, остаются прежние русские строки. Значения gProfile.lang в игре не проверены.
+local STRINGS = {
+    ru = { single = "Одиночная", menu = "В главном меню", setup = "Настройка игры", lobby = "В лобби", match = "В партии" },
+    en = { single = "Single player", menu = "In the main menu", setup = "Game setup", lobby = "In the lobby", match = "In a match" },
+    uk = { single = "Одинока гра", menu = "У головному меню", setup = "Налаштування гри", lobby = "У лобі", match = "У партії" },
+}
+local L = select(2, pcall(function()
+    locale.loadMod("steam_presence", { strings = STRINGS })
+    return locale.bind("steam_presence")
+end))
+if type(L) ~= "table" then L = nil end
+
+local function tr(key)
+    if L then
+        local ok, text = pcall(L.get, key, nil, STRINGS.ru[key])
+        if ok and type(text) == "string" then return text end
+    end
+    return STRINGS.ru[key]
+end
+
 -- "2v2" / "3x3" / "FFA 4" по живым игрокам и командам.
 local function modeText()
     local list = safe(players.list) or {}
-    if #list == 0 then return game.mode() == "offline" and "Одиночная" or game.mode() end
+    if #list == 0 then return game.mode() == "offline" and tr("single") or game.mode() end
     local teams = {}
     for _, p in ipairs(list) do
         teams[p.team or 0] = (teams[p.team or 0] or 0) + 1
@@ -25,7 +46,7 @@ local function modeText()
     table.sort(sizes)
     if #sizes == 2 then return sizes[1] .. "v" .. sizes[2] end
     if #sizes > 2 then return "FFA " .. #list end
-    return "Одиночная"
+    return tr("single")
 end
 
 -- Ники врагов (не своя команда), максимум 3.
@@ -56,19 +77,19 @@ end
 
 events.on("game.menu", function()
     steam.clear()
-    steam.setMatch({ status = "В главном меню" })
+    steam.setMatch({ status = tr("menu") })
 end)
 
 events.on("game.prepare", function()
     steam.clear()
     local mode = game.mode()
-    local where = (mode == "offline") and "Настройка игры" or "В лобби"
+    local where = (mode == "offline") and tr("setup") or tr("lobby")
     steam.setMatch({ status = where, mode = modeText() })
 end)
 
 events.on("game.start", function()
     steam.clear()
-    steam.setMatch({ status = "В партии", map = mapName(),
+    steam.setMatch({ status = tr("match"), map = mapName(),
                      mode = modeText(), opponents = opponents() })
 end)
 

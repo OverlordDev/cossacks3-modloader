@@ -2,6 +2,7 @@
 #include "ModelConvert.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -846,6 +847,15 @@ namespace
         if (asked >= p2)
             maxSide = p2;
     bool single = imageList.size() == 1 && palette.empty();
+    // Одна картинка идёт «как есть» только если она укладывается в предел. Раньше предел (texture_size, 512 у юнитов) тут
+    // не действовал: модель с одной текстурой 8192x8192 давала DDS в 85 МБ (юнит игры — 512x512), и это адресное
+    // пространство 32-битной игры. Слишком большую картинку ведём тем же путём, что атлас: он масштабирует её до предела.
+    if (single)
+    {
+        unsigned iw = 0, ih = 0;
+        if (ImageSize(ImageBytes(g, imageList[0]), &iw, &ih) && (iw > maxSide || ih > maxSide))
+            single = false;
+    }
     ab->single = single;
     ab->pcols = pcols;
     ab->cells = cells;
@@ -1035,12 +1045,21 @@ std::string ModelConvert::EmptyOsm()
     return out;
 }
 
+namespace
+{
+    // Поворот модели вокруг вертикали, градусы (ModelConvert::SetYaw): один и для статичных (.osm), и для скелетных (.oss).
+    double g_yawDeg = 0;
+}
+
 bool ModelConvert::GlbToOsm(const std::string& glb, const std::string& part, std::string* osm,
                             Atlas* atlas, unsigned maxTexture, Stats* stats, std::string* error)
 {
     Glb g;
     if (!ParseGlb(glb, &g, error))
         return false;
+    // При нуле не трогаем вершины вовсе: умножение на cos=1/sin=0 меняет знак нуля (-0.0 -> 0.0) и ломает хеши.
+    const bool yawed = g_yawDeg != 0;
+    const double yawRad = g_yawDeg * 3.14159265358979323846 / 180.0, yawCos = std::cos(yawRad), yawSin = std::sin(yawRad);
 
     std::vector<float> pos, uv; // игровые координаты и UV — по вершине
     std::vector<int> tris;      // уже в порядке игры
@@ -1102,8 +1121,15 @@ bool ModelConvert::GlbToOsm(const std::string& glb, const std::string& part, std
                     double wy = m[1] * x + m[5] * y + m[9] * z + m[13];
                     double wz = m[2] * x + m[6] * y + m[10] * z + m[14];
                     // glTF (Y вверх, лицом +Z) -> игра (Z вверх, лицом -Y): (x, -z, y) — ровно оси Blender.
-                    pos.push_back(static_cast<float>(wx));
-                    pos.push_back(static_cast<float>(-wz));
+                    double gx = wx, gy = -wz;
+                    if (yawed) // поворот вокруг вертикали (rotate в content.lua): против часовой, если смотреть сверху
+                    {
+                        const double rx = yawCos * gx - yawSin * gy;
+                        gy = yawSin * gx + yawCos * gy;
+                        gx = rx;
+                    }
+                    pos.push_back(static_cast<float>(gx));
+                    pos.push_back(static_cast<float>(gy));
                     pos.push_back(static_cast<float>(wy));
                     uv.push_back(t.empty() ? 0.f : static_cast<float>(t[i * 2]));
                     uv.push_back(t.empty() ? 0.f : static_cast<float>(1.0 - t[i * 2 + 1])); // v=0 внизу, как в игре
@@ -1388,6 +1414,7 @@ namespace
     {
         std::string name;
         std::vector<Channel> ch;
+        bool fixed = false; // имя клипа задал мододел (анимация из отдельного файла) — не угадывать и не переименовывать
     };
 
     bool ReadAnimations(const Glb& g, std::vector<Anim>* out, std::vector<std::string>* notes, std::string* error)
@@ -1445,12 +1472,37 @@ namespace
         return true;
     }
 
-    void SampleChannel(const Channel& c, double t, double* out)
+    // period > 0 — клип зациклен с таким периодом: после последнего ключа канал не замирает, а плавно идёт к ПЕРВОМУ ключу
+    // следующего оборота (он наступает через period после первого). Так склеен цикл ходьбы, у которого нет замыкающего
+    // дубля: Blender пишет кадры 1..32, а кадр 33 — это снова кадр 1.
+    void SampleChannel(const Channel& c, double t, double* out, double period = 0)
     {
         int comps = c.path == 1 ? 4 : 3;
         size_t n = c.times.size();
         auto val = [&](size_t i, int which) { return &c.values[(c.interp == 2 ? i * 3 + which : i) * comps]; };
         auto copy = [&](const double* p) { for (int i = 0; i < comps; ++i) out[i] = p[i]; };
+        if (period > 0 && n >= 2)
+        {
+            const double first = c.times[0], last = c.times[n - 1];
+            if (t < first)
+                t += period; // до первого ключа канала — продолжение прошлого оборота
+            if (t > last)
+            {
+                const double span = first + period - last;
+                const double u = span > 1e-12 ? std::min(1.0, (t - last) / span) : 0.0;
+                const double *a = val(n - 1, 1), *b = val(0, 1);
+                if (c.interp == 1)
+                    copy(a); // STEP: держим последнее значение до следующего оборота
+                else if (comps == 4)
+                    Slerp(a, b, u, out);
+                else
+                    for (int i = 0; i < comps; ++i)
+                        out[i] = a[i] + (b[i] - a[i]) * u;
+                if (comps == 4)
+                    QuatNormalize(out);
+                return;
+            }
+        }
         if (t <= c.times[0] || n == 1)
         {
             copy(val(0, 1));
@@ -1531,7 +1583,7 @@ namespace
     }
 
     // Мировые матрицы всех узлов в момент t (anim == nullptr — поза покоя).
-    void EvalWorld(const Graph& gr, const Anim* anim, double t, std::vector<Mat>* world)
+    void EvalWorld(const Graph& gr, const Anim* anim, double t, std::vector<Mat>* world, double period = 0)
     {
         std::vector<Trs> local = gr.rest;
         if (anim)
@@ -1540,7 +1592,7 @@ namespace
                 if (c.node < 0 || c.node >= gr.n)
                     continue;
                 double v[4];
-                SampleChannel(c, t, v);
+                SampleChannel(c, t, v, period);
                 Trs& x = local[c.node];
                 double* dst = c.path == 0 ? x.t : c.path == 1 ? x.q : x.s;
                 for (int i = 0; i < (c.path == 1 ? 4 : 3); ++i)
@@ -1565,11 +1617,26 @@ namespace
     }
 
     // Игровые оси: glTF (Y вверх, лицом +Z) -> (x, -z, y), как у статичных моделей.
+    // Поворот вокруг вертикали (SetYaw, g_yawDeg объявлен выше, у GlbToOsm): применяется и к вершинам (ToGame),
+    // и к матрицам кадров (GameAxes).
+
+    // C = Rz(yaw) * (x, -z, y): матрица перехода glTF -> игра с поворотом.
+    void GameAxes(double c[3][3])
+    {
+        const double a = g_yawDeg * 3.14159265358979323846 / 180.0, cs = std::cos(a), sn = std::sin(a);
+        const double base[3][3] = { { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 } };
+        const double rz[3][3] = { { cs, -sn, 0 }, { sn, cs, 0 }, { 0, 0, 1 } };
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                c[i][j] = rz[i][0] * base[0][j] + rz[i][1] * base[1][j] + rz[i][2] * base[2][j];
+    }
+
     void ToGame(const double* v, double* o)
     {
-        o[0] = v[0];
-        o[1] = -v[2];
-        o[2] = v[1];
+        double c[3][3];
+        GameAxes(c);
+        for (int i = 0; i < 3; ++i)
+            o[i] = c[i][0] * v[0] + c[i][1] * v[1] + c[i][2] * v[2];
     }
 
     std::string ClipName(std::string n)
@@ -1588,12 +1655,97 @@ namespace
     }
 }
 
+namespace
+{
+    // Имя без «Armature|» и «.001», с сохранением регистра: по нему режем слова (WalkForward -> walk, forward).
+    std::string ClipRaw(std::string n)
+    {
+        if (size_t bar = n.rfind('|'); bar != std::string::npos)
+            n.erase(0, bar + 1);
+        if (size_t dot = n.find('.'); dot != std::string::npos && dot > 0)
+            n.erase(dot);
+        return n;
+    }
+
+    // Слова имени: границы — не буква/цифра и переход строчная -> Заглавная. Всё в нижнем регистре.
+    std::vector<std::string> NameWords(const std::string& raw)
+    {
+        std::vector<std::string> words;
+        std::string cur;
+        auto flush = [&] {
+            if (!cur.empty())
+                words.push_back(cur);
+            cur.clear();
+        };
+        for (size_t i = 0; i < raw.size(); ++i)
+        {
+            unsigned char c = static_cast<unsigned char>(raw[i]);
+            if (!isalnum(c))
+            {
+                flush();
+                continue;
+            }
+            if (isupper(c) && i > 0 && islower(static_cast<unsigned char>(raw[i - 1])))
+                flush();
+            cur += static_cast<char>(tolower(c));
+        }
+        flush();
+        return words;
+    }
+
+    // Какая анимация файла годится на роль игры: слово имени начинается с ключевого слова (running -> run -> walk).
+    // Ключевые слова по убыванию приоритета; уже занятые анимации не берём. -1 — не нашлось.
+    int GuessAnim(const std::string& role, const std::vector<std::string>& raw, const std::vector<char>& taken)
+    {
+        static const std::map<std::string, std::vector<std::string>> kWords = {
+            { "walk", { "walk", "run", "jog", "sprint", "march", "locomotion", "stride", "move" } },
+            { "idle", { "idle", "stand", "breath", "rest", "wait", "relax" } },
+            { "attack", { "attack", "shoot", "shot", "fire", "firing", "slash", "strike", "punch", "kick", "swing", "stab", "fight", "melee", "cast", "throw" } },
+            { "death", { "death", "die", "dying", "dead", "killed", "defeat", "fall" } },
+        };
+        auto it = kWords.find(role);
+        if (it == kWords.end())
+            return -1;
+        for (const std::string& key : it->second)
+            for (size_t i = 0; i < raw.size(); ++i)
+            {
+                if (taken[i])
+                    continue;
+                for (const std::string& w : NameWords(raw[i]))
+                    if (w.rfind(key, 0) == 0)
+                        return static_cast<int>(i);
+            }
+        return -1;
+    }
+
+    // Имя кости для сопоставления между файлами: без регистра и без пространства имён ("mixamorig:Hips",
+    // "mixamorig1:Hips", "mixamorig_Hips" -> "hips"), чтобы анимацию из другого экспорта узнать на нашем скелете.
+    std::string BoneKey(std::string n)
+    {
+        for (char& c : n)
+            c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        if (size_t colon = n.rfind(':'); colon != std::string::npos)
+            n.erase(0, colon + 1);
+        else if (n.rfind("mixamorig", 0) == 0)
+        {
+            size_t p = 9;
+            while (p < n.size() && isdigit(static_cast<unsigned char>(n[p])))
+                ++p;
+            if (p < n.size() && (n[p] == '_' || n[p] == '.'))
+                ++p;
+            n.erase(0, p);
+        }
+        return n;
+    }
+}
+
 static bool g_directFrames = false;
 void ModelConvert::SetDirectFrames(bool direct) { g_directFrames = direct; }
+void ModelConvert::SetYaw(double degrees) { g_yawDeg = degrees; }
 
 bool ModelConvert::GlbToOss(const std::string& glb, const std::string& part, std::string* oss, std::vector<Clip>* clips,
                             Atlas* atlas, unsigned maxTexture, float scale, SkelStats* stats,
-                            std::vector<std::string>* notes, std::string* error)
+                            std::vector<std::string>* notes, std::string* error, AnimOptions* opt)
 {
     Glb g;
     if (!ParseGlb(glb, &g, error))
@@ -1609,6 +1761,81 @@ bool ModelConvert::GlbToOss(const std::string& glb, const std::string& part, std
     std::vector<Anim> anims;
     if (!ReadAnimations(g, &anims, notes, error))
         return false;
+
+    // Анимации из других файлов (Mixamo: персонаж отдельно, каждая анимация отдельным .glb). Каналы переносятся на кости
+    // персонажа по именам узлов; клип получает имя, которое задал мододел. Скелет в файле анимации должен быть тот же.
+    if (opt)
+        for (const AnimOptions::Extra& ex : opt->extra)
+        {
+            Glb eg;
+            std::string perr;
+            if (!ParseGlb(ex.glb, &eg, &perr))
+                return *error = "animation file " + ex.label + ": " + perr, false;
+            std::vector<Anim> ea;
+            if (!ReadAnimations(eg, &ea, notes, &perr))
+                return *error = "animation file " + ex.label + ": " + perr, false;
+            if (ea.empty())
+                return *error = "animation file " + ex.label + " has no animations (Blender: File > Export > glTF, enable Animation)", false;
+            const Anim* pick = &ea.front();
+            if (!ex.animation.empty())
+            {
+                pick = nullptr;
+                const std::string want = ClipName(ex.animation);
+                for (const Anim& a : ea)
+                    if (!pick && ClipName(a.name) == want)
+                        pick = &a;
+                for (const Anim& a : ea)
+                    if (!pick && ClipName(a.name).find(want) != std::string::npos)
+                        pick = &a;
+                if (!pick)
+                {
+                    std::string have;
+                    for (const Anim& a : ea)
+                        have += (have.empty() ? "'" : ", '") + a.name + "'";
+                    return *error = "animation '" + ex.animation + "' is not in " + ex.label + " (it has: " + have + ")", false;
+                }
+            }
+            std::map<std::string, int> baseNode; // ключ имени кости -> узел персонажа (первый из одинаковых)
+            for (int i = 0; i < gr.n; ++i)
+                baseNode.emplace(BoneKey(NodeName(g, i)), i);
+            Anim moved;
+            moved.name = ex.clip;
+            moved.fixed = true;
+            size_t dropped = 0;
+            std::vector<std::string> lost;
+            for (const Channel& c : pick->ch)
+            {
+                auto it = baseNode.find(BoneKey(NodeName(eg, c.node)));
+                if (it == baseNode.end())
+                {
+                    ++dropped;
+                    std::string nm = NodeName(eg, c.node);
+                    if (lost.size() < 4 && std::find(lost.begin(), lost.end(), nm) == lost.end())
+                        lost.push_back(nm);
+                    continue;
+                }
+                Channel cc = c;
+                cc.node = it->second;
+                moved.ch.push_back(std::move(cc));
+            }
+            if (moved.ch.empty() || moved.ch.size() < dropped)
+            {
+                std::string names;
+                for (const std::string& n : lost)
+                    names += (names.empty() ? "'" : ", '") + n + "'";
+                return *error = "animation file " + ex.label + ": bone names do not match the character (" + std::to_string(dropped) +
+                                " of " + std::to_string(pick->ch.size()) + " channels have no bone, e.g. " + names +
+                                "). The animation must be exported for the SAME skeleton as the character (Mixamo: the same character)",
+                       false;
+            }
+            if (dropped && notes)
+                notes->push_back("animation file " + ex.label + ": " + std::to_string(dropped) + " of " + std::to_string(pick->ch.size()) +
+                                 " channels have no bone in the character and are ignored");
+            if (opt->info.size() < 200)
+                opt->info.push_back("clip '" + ex.clip + "' taken from " + ex.label + " ('" + pick->name + "'), " +
+                                    std::to_string(moved.ch.size()) + " channels matched by bone names");
+            anims.push_back(std::move(moved));
+        }
 
     // Узлы этой части: поддеревья корней сцены с нужным именем.
     std::vector<char> inPart(gr.n, 0);
@@ -1932,54 +2159,188 @@ bool ModelConvert::GlbToOss(const std::string& glb, const std::string& part, std
     for (int b = 0; b < nb; ++b)
         if (boneNode[b] >= 0 && !InvertAffine(restWorld[boneNode[b]], &invRest[b]))
             return *error = "bone '" + NodeName(g, boneNode[b]) + "' has a degenerate rest matrix (zero scale)", false;
+    // Время клипа. Клип идёт от begin до end (секунды glTF), кадр k — в момент begin + k/30, у зацикленного без замыкающего
+    // дубля (period > 0) — begin + k*period/count с оборотом после последнего ключа.
+    //  * begin — первый ключ анимированных каналов (3+ ключа), а не 0: Blender с «Always Sample Animations» пишет кадры
+    //    1..N, и до первого ключа поза держится — это 1-2 одинаковых кадра в начале каждого цикла (запинка шага);
+    //    каналы «константа» (2 ключа: начало и конец) начало не двигают.
+    //  * ходьба/покой/бег (имя walk*, idle*, run*) без замыкающего дубля: период = (последний - первый ключ) + шаг между ключами,
+    //    кадры по кругу. Родные клипы так и устроены: все кадры разные, после последнего снова первый.
     struct ClipFrames
     {
         std::string name;
         const Anim* anim;
-        double dur;
+        double begin;
+        double end;
+        double period; // 0 — не зациклен без дубля
         int count;
+        int proc = 0;  // 1 — достроенное падение назад (смерть по умолчанию), анимации у такого клипа нет
+        bool closed = false; // последний кадр равен первому (с точностью до сдвига) — повторный кадр отброшен
+        std::vector<double> times; // момент (секунды glTF) каждого кадра клипа: по ним убирается дрейф
     };
     std::vector<ClipFrames> cf;
-    std::set<std::string> usedNames;
-    for (const Anim* a : partAnims)
+
+    // Имена клипов. Как называется клип, решает не только файл: мододел может назвать анимацию ролью игры
+    // (clips = { walk = "Running" }), а без явного указания роль walk/idle/attack/death угадывается по имени
+    // (Running -> walk, Standing -> idle, Slash -> attack, Dying -> death), если анимации с таким именем нет.
+    std::vector<std::string> clipNames(partAnims.size());
     {
-        double dur = 0;
+        std::vector<std::string> raw(partAnims.size()), base(partAnims.size());
+        std::vector<char> assigned(partAnims.size(), 0);
+        for (size_t i = 0; i < partAnims.size(); ++i)
+        {
+            raw[i] = ClipRaw(partAnims[i]->name);
+            base[i] = ClipName(partAnims[i]->name);
+            if (base[i].empty())
+                base[i] = "clip";
+        }
+        auto filesHave = [&] {
+            std::string s;
+            for (size_t i = 0; i < raw.size(); ++i)
+                s += (s.empty() ? "'" : ", '") + raw[i] + "'";
+            return s;
+        };
+        if (opt)
+        {
+            for (const auto& r : opt->roles) // явные роли из content.lua
+            {
+                const std::string role = ClipName(r.first), want = ClipName(r.second);
+                int pick = -1;
+                for (size_t i = 0; i < base.size() && pick < 0; ++i)
+                    if (!assigned[i] && !partAnims[i]->fixed && base[i] == want)
+                        pick = static_cast<int>(i);
+                for (size_t i = 0; i < base.size() && pick < 0; ++i)
+                    if (!assigned[i] && !partAnims[i]->fixed && base[i].find(want) != std::string::npos)
+                        pick = static_cast<int>(i);
+                if (pick < 0)
+                {
+                    if (notes)
+                        notes->push_back("clips: no animation like '" + r.second + "' for '" + r.first + "' (the file has: " + filesHave() + ")");
+                    continue;
+                }
+                clipNames[pick] = role;
+                assigned[pick] = 1;
+                opt->info.push_back("clip '" + raw[pick] + "' is used as '" + role + "' (set in content.lua)");
+            }
+            for (size_t i = 0; i < partAnims.size(); ++i) // клипы из отдельных файлов уже названы мододелом
+                if (partAnims[i]->fixed && !assigned[i])
+                {
+                    clipNames[i] = base[i];
+                    assigned[i] = 1;
+                }
+            if (opt->guessRoles)
+                for (const char* role : { "walk", "idle", "attack", "death" })
+                {
+                    bool have = false;
+                    for (size_t i = 0; i < base.size(); ++i)
+                        if ((assigned[i] ? clipNames[i] : base[i]).rfind(role, 0) == 0)
+                            have = true;
+                    if (have)
+                        continue;
+                    int pick = GuessAnim(role, raw, assigned);
+                    if (pick < 0)
+                        continue;
+                    clipNames[pick] = role;
+                    assigned[pick] = 1;
+                    opt->info.push_back("clip '" + raw[pick] + "' is used as '" + role + "' (guessed by the name; to choose another: clips = { " +
+                                        role + " = \"...\" })");
+                }
+        }
+        // Имена должны быть разными. Назначенные (роль, отдельный файл) занимают имя первыми — «_2» достаётся остальным.
+        std::set<std::string> used;
+        for (int pass = 0; pass < 2; ++pass)
+            for (size_t i = 0; i < partAnims.size(); ++i)
+            {
+                if ((pass == 0) != static_cast<bool>(assigned[i]))
+                    continue;
+                std::string name = assigned[i] ? clipNames[i] : base[i];
+                std::string stem = name;
+                for (int k = 2; !used.insert(name).second; ++k)
+                    name = stem + "_" + std::to_string(k);
+                clipNames[i] = name;
+            }
+    }
+    const bool trimDrift = opt && opt->inPlace; // у ходьбы/бега/покоя убираем смещение вперёд, запечённое в анимацию
+    auto isLoopName = [](const std::string& n) { return n.rfind("walk", 0) == 0 || n.rfind("idle", 0) == 0 || n.rfind("run", 0) == 0; };
+    for (size_t ai = 0; ai < partAnims.size(); ++ai)
+    {
+        const Anim* a = partAnims[ai];
+        double end = 0, firstAny = 1e30, firstAnimated = 1e30;
+        std::vector<double> gaps;
         for (const Channel& c : a->ch)
             if (c.node >= 0 && c.node < gr.n && inPart[c.node])
-                dur = std::max(dur, c.times.back());
-        std::string name = ClipName(a->name);
-        if (name.empty())
-            name = "clip";
-        for (int k = 2; !usedNames.insert(name).second; ++k)
-            name = ClipName(a->name) + "_" + std::to_string(k);
-        int steps = static_cast<int>(std::ceil(dur * 30.0 - 1e-6));
+            {
+                end = std::max(end, c.times.back());
+                firstAny = std::min(firstAny, c.times.front());
+                if (c.times.size() >= 3)
+                {
+                    firstAnimated = std::min(firstAnimated, c.times.front());
+                    gaps.push_back(c.times[1] - c.times[0]);
+                }
+            }
+        const double begin = firstAnimated < 1e29 ? firstAnimated : firstAny < 1e29 ? firstAny : 0.0;
+        const std::string name = clipNames[ai];
+        const bool loopName = isLoopName(name);
+        const double span = std::max(0.0, end - begin);
+        // Допуск 1e-3 кадра: времена ключей в .glb — float32 (1.3333334 вместо 1.3333333), и ровные 40 кадров иначе
+        // превращаются в 41 с лишним кадром, повторяющим первый.
+        int steps = static_cast<int>(std::ceil(span * 30.0 - 1e-3));
         int count = std::max(0, steps) + 1;
+        double period = 0;
         // Цикл, у которого последний кадр равен первому (оборот лопастей, шаг): в игре клип играется по кругу, и
-        // повторный кадр даёт запинку — отбрасываем его.
+        // повторный кадр даёт запинку — отбрасываем его. У ходьбы с запечённым движением вперёд (Mixamo без «In Place»)
+        // последний кадр отличается от первого только сдвигом по горизонтали — его убирает дрейф ниже, поэтому в сравнении
+        // горизонтальный сдвиг кости (x и z в осях glTF) не участвует.
+        const bool skipSlide = trimDrift && loopName;
+        bool closed = false;
         if (steps >= 2)
         {
             std::vector<Mat> w0, w1;
-            EvalWorld(gr, a, 0, &w0);
-            EvalWorld(gr, a, dur, &w1);
-            bool same = true;
-            for (int b = 0; b < nb && same; ++b)
+            EvalWorld(gr, a, begin, &w0);
+            EvalWorld(gr, a, end, &w1);
+            closed = true;
+            for (int b = 0; b < nb && closed; ++b)
                 if (boneNode[b] >= 0)
                 {
                     Mat m0 = Mul(w0[boneNode[b]], invRest[b]), m1 = Mul(w1[boneNode[b]], invRest[b]);
                     for (int i = 0; i < 16; ++i)
-                        if (std::fabs(m0.m[i] - m1.m[i]) > 1e-5)
-                            same = false;
+                        if (std::fabs(m0.m[i] - m1.m[i]) > 1e-5 && !(skipSlide && (i == 12 || i == 14)))
+                            closed = false;
                 }
-            if (same)
+            if (closed)
                 --count;
         }
-        cf.push_back({ name, a, dur, count });
+        if (!closed && loopName && steps >= 2)
+        {
+            std::sort(gaps.begin(), gaps.end());
+            const double gap = gaps.empty() ? 1.0 / 30.0 : std::clamp(gaps[gaps.size() / 2], 1.0 / 120.0, 1.0);
+            period = span + gap;
+            count = std::max(2, static_cast<int>(std::lround(period * 30.0)));
+        }
+        cf.push_back({ name, a, begin, end, period, count });
+        cf.back().closed = closed;
     }
     if (cf.empty())
     {
-        cf.push_back({ "idle", nullptr, 0, 1 }); // без анимации — одна поза покоя как клип idle
+        cf.push_back({ "idle", nullptr, 0, 0, 0, 1 }); // без анимации — одна поза покоя как клип idle
         if (notes && nb > 1)
             notes->push_back("no animation in the .glb: the model is exported as a still pose (clip 'idle')");
+    }
+    // Нет клипа смерти (ни свой, ни угаданный, ни из отдельного файла): строим падение назад из позы покоя. Иначе
+    // FillClips подставил бы idle, и убитый юнит стоял бы столбом, пока не исчезнет.
+    constexpr int kFallFrames = 30, kFallHold = 15;
+    if (opt && opt->fallDeath)
+    {
+        bool hasDeath = false;
+        for (const ClipFrames& c : cf)
+            hasDeath = hasDeath || c.name.rfind("death", 0) == 0;
+        if (!hasDeath)
+        {
+            ClipFrames fall{ "death", nullptr, 0, 0, 0, kFallFrames + kFallHold };
+            fall.proc = 1;
+            cf.push_back(std::move(fall));
+            opt->info.push_back("no death animation: the unit falls backwards (own animation: clips = { death = \"...\" } or animations = { death = \"models/die.glb\" })");
+        }
     }
     long long totalFrames = 2;
     for (const ClipFrames& c : cf)
@@ -1994,79 +2355,248 @@ bool ModelConvert::GlbToOss(const std::string& glb, const std::string& part, std
         for (int b = 0; b < nb; ++b)
             slot(f, b)[6] = 1.f;
 
+    double Cm[3][3]; // оси glTF -> игра с поворотом (SetYaw); та же матрица, что у вершин
+    GameAxes(Cm);
     std::vector<Clip> outClips;
     int frame = 1;
     bool scaleWarned = false;
-    for (const ClipFrames& c : cf)
+
+    // Запись кости кадра <-> матрица: вершина p' = A·p + t. В файле кватернион сопряжённый (A = R(q)ᵀ); при frames = "direct" — обычный.
+    auto quatToMat = [](const double q[4], double R[3][3]) {
+        const double x = q[0], y = q[1], z = q[2], w = q[3];
+        R[0][0] = 1 - 2 * (y * y + z * z); R[0][1] = 2 * (x * y - z * w);     R[0][2] = 2 * (x * z + y * w);
+        R[1][0] = 2 * (x * y + z * w);     R[1][1] = 1 - 2 * (x * x + z * z); R[1][2] = 2 * (y * z - x * w);
+        R[2][0] = 2 * (x * z - y * w);     R[2][1] = 2 * (y * z + x * w);     R[2][2] = 1 - 2 * (x * x + y * y);
+    };
+    auto decodeRecord = [&](const float* r, double A[3][3], double t[3]) {
+        double q[4] = { r[3], r[4], r[5], r[6] };
+        if (!g_directFrames)
+            q[0] = -q[0], q[1] = -q[1], q[2] = -q[2];
+        quatToMat(q, A);
+        t[0] = r[0], t[1] = r[1], t[2] = r[2];
+    };
+    auto encodeRecord = [&](float* out, const double A[3][3], const double t[3], const float* prev) {
+        double cols[9], q[4];
+        for (int cc = 0; cc < 3; ++cc)
+            for (int r = 0; r < 3; ++r)
+                cols[cc * 3 + r] = A[r][cc];
+        QuatFromColumns(cols, q);
+        double qs[4] = { g_directFrames ? q[0] : -q[0], g_directFrames ? q[1] : -q[1], g_directFrames ? q[2] : -q[2], q[3] };
+        const double pq[4] = { prev ? prev[3] : 0, prev ? prev[4] : 0, prev ? prev[5] : 0, prev ? prev[6] : 1 };
+        if ((prev && QuatDot(qs, pq) < 0) || (!prev && qs[3] < 0))
+            for (double& v : qs)
+                v = -v;
+        out[0] = static_cast<float>(t[0]), out[1] = static_cast<float>(t[1]), out[2] = static_cast<float>(t[2]);
+        for (int i = 0; i < 4; ++i)
+            out[3 + i] = static_cast<float>(qs[i]);
+    };
+
+    // Падение назад (смерть по умолчанию). Основа — поза первого кадра idle (или покоя). Всё тело поворачивается вокруг боковой
+    // оси игры X через ступни на 90° (голова к +Y: у игры «вперёд» — −Y), по закону падения (ускоряясь), и поднимается ровно
+    // настолько, чтобы самая низкая точка тела осталась на уровне земли, а не ушла под неё. Последние кадры держат позу.
+    std::vector<std::array<double, 3>> fallBase; // вершины в базовой позе
+    int fallBaseFrame = 0;
+    double fallFloor = 0; // самая низкая точка базовой позы
+    auto prepareFall = [&]() {
+        for (const Clip& oc : outClips)
+            if (oc.name.rfind("idle", 0) == 0)
+            {
+                fallBaseFrame = oc.first;
+                break;
+            }
+        std::vector<std::array<std::array<double, 4>, 3>> mats(nb); // строки [A | t] каждой кости
+        for (int b = 0; b < nb; ++b)
+        {
+            double A[3][3], t[3];
+            decodeRecord(slot(fallBaseFrame, b), A, t);
+            for (int i = 0; i < 3; ++i)
+                mats[b][i] = { A[i][0], A[i][1], A[i][2], t[i] };
+        }
+        fallBase.clear();
+        fallFloor = 1e30;
+        for (size_t v = 0; v < vbone.size(); ++v)
+        {
+            const auto& m = mats[vbone[v]];
+            std::array<double, 3> p{};
+            for (int i = 0; i < 3; ++i)
+                p[i] = m[i][0] * pos[v * 3] + m[i][1] * pos[v * 3 + 1] + m[i][2] * pos[v * 3 + 2] + m[i][3];
+            fallFloor = std::min(fallFloor, p[2]);
+            fallBase.push_back(p);
+        }
+    };
+    auto writeFall = [&](int f, int k) {
+        double e = std::min(1.0, k / static_cast<double>(kFallFrames - 1));
+        e *= e;
+        const double th = -1.5707963267948966 * e, cs = std::cos(th), sn = std::sin(th);
+        double lowest = 1e30;
+        for (const auto& p : fallBase)
+            lowest = std::min(lowest, sn * p[1] + cs * p[2]);
+        const double lift = fallBase.empty() ? 0.0 : fallFloor - lowest;
+        const double Rf[3][3] = { { 1, 0, 0 }, { 0, cs, -sn }, { 0, sn, cs } };
+        for (int b = 0; b < nb; ++b)
+        {
+            double A[3][3], t[3], An[3][3], tn[3];
+            decodeRecord(slot(fallBaseFrame, b), A, t);
+            for (int i = 0; i < 3; ++i)
+            {
+                for (int j = 0; j < 3; ++j)
+                    An[i][j] = Rf[i][0] * A[0][j] + Rf[i][1] * A[1][j] + Rf[i][2] * A[2][j];
+                tn[i] = Rf[i][0] * t[0] + Rf[i][1] * t[1] + Rf[i][2] * t[2] + (i == 2 ? lift : 0.0);
+            }
+            encodeRecord(slot(f, b), An, tn, k > 0 ? slot(f - 1, b) : nullptr);
+        }
+    };
+
+    // Кадр кости для всех костей в момент time: dst — nb записей по 7 float (запись неподвижной кости не трогается, там уже
+    // единичная), prev — запись предыдущего кадра клипа того же вида (nullptr у первого кадра): по нему выбирается знак кватерниона.
+    auto bake = [&](const Anim* anim, double time, double period, float* dst, const float* prev) {
+        std::vector<Mat> world;
+        EvalWorld(gr, anim, time, &world, period);
+        for (int b = 0; b < nb; ++b)
+        {
+            float* out = dst + static_cast<size_t>(b) * 7;
+            if (boneNode[b] < 0)
+                continue; // статичная кость: единичная
+            Mat M = Mul(world[boneNode[b]], invRest[b]); // сустав сейчас * сустав в покое^-1, оси glTF
+            // Сопряжение осями: R' = C R Cᵀ, t' = C t (C: (x, -z, y), поворот без отражения).
+            double R[3][3], Rg[3][3], t[3] = { M.m[12], M.m[13], M.m[14] }, tg[3];
+            for (int cc = 0; cc < 3; ++cc)
+                for (int r = 0; r < 3; ++r)
+                    R[r][cc] = M.m[cc * 4 + r];
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                {
+                    double s = 0;
+                    for (int a = 0; a < 3; ++a)
+                        for (int bb = 0; bb < 3; ++bb)
+                            s += Cm[i][a] * R[a][bb] * Cm[j][bb];
+                    Rg[i][j] = s;
+                }
+            for (int i = 0; i < 3; ++i)
+                tg[i] = Cm[i][0] * t[0] + Cm[i][1] * t[1] + Cm[i][2] * t[2];
+            // Масштаб в анимации кадр кости не хранит (только поворот и сдвиг).
+            double colLen = 0;
+            for (int cc = 0; cc < 3; ++cc)
+                colLen += std::fabs(std::sqrt(Rg[0][cc] * Rg[0][cc] + Rg[1][cc] * Rg[1][cc] + Rg[2][cc] * Rg[2][cc]) - 1);
+            if (colLen > 0.02 && !scaleWarned)
+            {
+                scaleWarned = true;
+                if (notes)
+                    notes->push_back("bone '" + NodeName(g, boneNode[b]) + "' changes scale in the animation — the game stores rotation and offset only, scale is dropped");
+            }
+            double cols[9], q[4];
+            for (int cc = 0; cc < 3; ++cc)
+            {
+                double len = std::sqrt(Rg[0][cc] * Rg[0][cc] + Rg[1][cc] * Rg[1][cc] + Rg[2][cc] * Rg[2][cc]);
+                for (int r = 0; r < 3; ++r)
+                    cols[cc * 3 + r] = len > 1e-9 ? Rg[r][cc] / len : (r == cc ? 1 : 0);
+            }
+            QuatFromColumns(cols, q);
+            // В файле игры кватернион сопряжённый: p' = R(q)ᵀ·p + t.
+            double qs[4] = { g_directFrames ? q[0] : -q[0], g_directFrames ? q[1] : -q[1], g_directFrames ? q[2] : -q[2], q[3] };
+            const float* pv = prev ? prev + static_cast<size_t>(b) * 7 : nullptr;
+            const double pq[4] = { pv ? pv[3] : 0, pv ? pv[4] : 0, pv ? pv[5] : 0, pv ? pv[6] : 1 };
+            if ((pv && QuatDot(qs, pq) < 0) || (!pv && qs[3] < 0)) // знак как у соседнего кадра — без «перелёта» при интерполяции
+                for (double& v : qs)
+                    v = -v;
+            out[0] = static_cast<float>(tg[0] * scale);
+            out[1] = static_cast<float>(tg[1] * scale);
+            out[2] = static_cast<float>(tg[2] * scale);
+            for (int i = 0; i < 4; ++i)
+                out[3 + i] = static_cast<float>(qs[i]);
+        }
+    };
+
+    for (ClipFrames& c : cf)
     {
         Clip clip;
         clip.name = c.name;
         clip.first = frame;
+        if (c.proc == 1)
+            prepareFall();
         for (int k = 0; k < c.count; ++k, ++frame)
         {
-            std::vector<Mat> world;
-            double time = std::min(k / 30.0, c.dur);
-            EvalWorld(gr, c.anim, time, &world);
-            for (int b = 0; b < nb; ++b)
+            if (c.proc == 1)
             {
-                float* out = slot(frame, b);
-                if (boneNode[b] < 0)
-                    continue; // статичная кость: единичная
-                Mat M = Mul(world[boneNode[b]], invRest[b]); // сустав сейчас * сустав в покое^-1, оси glTF
-                // Сопряжение осями: R' = C R Cᵀ, t' = C t (C: (x, -z, y), поворот без отражения).
-                double R[3][3], Rg[3][3], t[3] = { M.m[12], M.m[13], M.m[14] }, tg[3];
-                for (int cc = 0; cc < 3; ++cc)
-                    for (int r = 0; r < 3; ++r)
-                        R[r][cc] = M.m[cc * 4 + r];
-                static const int Cm[3][3] = { { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 } };
-                for (int i = 0; i < 3; ++i)
-                    for (int j = 0; j < 3; ++j)
-                    {
-                        double s = 0;
-                        for (int a = 0; a < 3; ++a)
-                            for (int bb = 0; bb < 3; ++bb)
-                                s += Cm[i][a] * R[a][bb] * Cm[j][bb];
-                        Rg[i][j] = s;
-                    }
-                for (int i = 0; i < 3; ++i)
-                    tg[i] = Cm[i][0] * t[0] + Cm[i][1] * t[1] + Cm[i][2] * t[2];
-                // Масштаб в анимации кадр кости не хранит (только поворот и сдвиг).
-                double colLen = 0;
-                for (int cc = 0; cc < 3; ++cc)
-                    colLen += std::fabs(std::sqrt(Rg[0][cc] * Rg[0][cc] + Rg[1][cc] * Rg[1][cc] + Rg[2][cc] * Rg[2][cc]) - 1);
-                if (colLen > 0.02 && !scaleWarned)
-                {
-                    scaleWarned = true;
-                    if (notes)
-                        notes->push_back("bone '" + NodeName(g, boneNode[b]) + "' changes scale in the animation — the game stores rotation and offset only, scale is dropped");
-                }
-                double cols[9], q[4];
-                for (int cc = 0; cc < 3; ++cc)
-                {
-                    double len = std::sqrt(Rg[0][cc] * Rg[0][cc] + Rg[1][cc] * Rg[1][cc] + Rg[2][cc] * Rg[2][cc]);
-                    for (int r = 0; r < 3; ++r)
-                        cols[cc * 3 + r] = len > 1e-9 ? Rg[r][cc] / len : (r == cc ? 1 : 0);
-                }
-                QuatFromColumns(cols, q);
-                // В файле игры кватернион сопряжённый: p' = R(q)ᵀ·p + t.
-                double qs[4] = { g_directFrames ? q[0] : -q[0], g_directFrames ? q[1] : -q[1], g_directFrames ? q[2] : -q[2], q[3] };
-                const float* prev = slot(frame - 1, b);
-                double pq[4] = { prev[3], prev[4], prev[5], prev[6] };
-                if (k > 0 && QuatDot(qs, pq) < 0)
-                    for (double& v : qs)
-                        v = -v;
-                else if (k == 0 && qs[3] < 0)
-                    for (double& v : qs)
-                        v = -v;
-                out[0] = static_cast<float>(tg[0] * scale);
-                out[1] = static_cast<float>(tg[1] * scale);
-                out[2] = static_cast<float>(tg[2] * scale);
-                for (int i = 0; i < 4; ++i)
-                    out[3 + i] = static_cast<float>(qs[i]);
+                writeFall(frame, k);
+                c.times.push_back(0.0);
+                continue;
             }
+            double time = c.period > 0 ? c.begin + k * c.period / c.count : std::min(c.begin + k / 30.0, c.end);
+            c.times.push_back(time);
+            bake(c.anim, time, c.period, slot(frame, 0), k > 0 ? slot(frame - 1, 0) : nullptr);
         }
         clip.last = frame - 1;
         outClips.push_back(clip);
+    }
+
+    // Движение вперёд, запечённое в анимацию (Mixamo без «In Place», root motion): игра двигает юнита сама, и если ходьба ещё
+    // и уезжает вперёд, юнит едет, а в конце цикла отскакивает назад — «дёргается». Сдвиг за цикл — это разность центра модели
+    // (среднее по вершинам, мир игры) между концом и началом клипа: позы там одинаковы с точностью до этого сдвига (клип
+    // «замкнут», проверено выше), поэтому качание вбок и подпрыгивание в разность не попадают. Сдвиг растёт по прямой, и его
+    // кадр за кадром вычитают из сдвига всех костей. Меньше 5 см за цикл — не снос, не трогаем. Клипы без замыкающего ключа
+    // (кадры 1..N без повторного первого) оценить нельзя — оставляем как есть.
+    if (trimDrift)
+    {
+        std::vector<std::array<std::array<double, 4>, 3>> mats(nb);
+        const size_t nv = vbone.size();
+        const size_t stride = std::max<size_t>(1, nv / 1500);
+        auto centre = [&](const float* rec, double* cx, double* cy) { // центр модели в позе записей rec (nb записей)
+            for (int b = 0; b < nb; ++b)
+            {
+                double A[3][3], t[3];
+                decodeRecord(rec + static_cast<size_t>(b) * 7, A, t);
+                for (int i = 0; i < 3; ++i)
+                    mats[b][i] = { A[i][0], A[i][1], A[i][2], t[i] };
+            }
+            double sx = 0, sy = 0;
+            size_t cnt = 0;
+            for (size_t v = 0; v < nv; v += stride, ++cnt)
+            {
+                const auto& m = mats[vbone[v]];
+                const double px = pos[v * 3], py = pos[v * 3 + 1], pz = pos[v * 3 + 2];
+                sx += m[0][0] * px + m[0][1] * py + m[0][2] * pz + m[0][3];
+                sy += m[1][0] * px + m[1][1] * py + m[1][2] * pz + m[1][3];
+            }
+            *cx = cnt ? sx / cnt : 0;
+            *cy = cnt ? sy / cnt : 0;
+        };
+        std::vector<float> atEnd(static_cast<size_t>(nb) * 7);
+        for (size_t ci = 0; ci < cf.size() && ci < outClips.size(); ++ci)
+        {
+            const ClipFrames& c = cf[ci];
+            const Clip& oc = outClips[ci];
+            if (c.proc != 0 || !c.closed || !isLoopName(c.name) || c.end - c.begin < 1e-6)
+                continue;
+            for (int b = 0; b < nb; ++b) // запись неподвижной кости — единичная, как в кадрах клипа
+                for (int i = 0; i < 7; ++i)
+                    atEnd[static_cast<size_t>(b) * 7 + i] = i == 6 ? 1.f : 0.f;
+            bake(c.anim, c.end, 0.0, atEnd.data(), nullptr);
+            double x0, y0, x1, y1;
+            centre(slot(oc.first, 0), &x0, &y0);
+            centre(atEnd.data(), &x1, &y1);
+            const double dx = x1 - x0, dy = y1 - y0, total = std::hypot(dx, dy);
+            if (total < 0.05)
+                continue;
+            for (size_t k = 0; k < c.times.size(); ++k)
+            {
+                const double f = (c.times[k] - c.begin) / (c.end - c.begin); // доля цикла: сдвиг растёт по прямой
+                for (int b = 0; b < nb; ++b)
+                    if (boneNode[b] >= 0)
+                    {
+                        float* r = slot(oc.first + static_cast<int>(k), b);
+                        r[0] -= static_cast<float>(dx * f);
+                        r[1] -= static_cast<float>(dy * f);
+                    }
+            }
+            if (opt)
+            {
+                char metres[32];
+                std::snprintf(metres, sizeof(metres), "%.2f", total);
+                opt->info.push_back("clip '" + c.name + "': the animation moves the model " + metres +
+                                    " m per cycle; that movement is removed (the game moves the unit itself; in_place = false keeps it)");
+            }
+        }
     }
     for (int b = 0; b < nb; ++b) // запасной кадр = последний
         std::memcpy(slot(frame, b), slot(frame - 1, b), 7 * sizeof(float));
@@ -2090,8 +2620,14 @@ bool ModelConvert::GlbToOss(const std::string& glb, const std::string& part, std
         Put32(out, static_cast<uint32_t>(vbone[v]));
         PutF(out, 1.f);
     }
-    for (float f : frames)
-        PutF(out, f);
+    // Кадры в файле лежат ПО КОСТЯМ: все кадры кости 0, затем все кадры кости 1 и т.д. (индекс записи = кость * n_frames + кадр).
+    // Не «по кадрам»: так у 153 из 153 родных моделей с 2+ костями кадр 0 даёт единичные матрицы у всех костей (по кадрам — у 35).
+    // Игра читает именно так; запись по кадрам давала кашу из чужих поворотов, у моделей с одной костью раскладки совпадают.
+    // Внутри конвертера кадры хранятся по кадрам (slot), переставляем только при записи.
+    for (int b = 0; b < nb; ++b)
+        for (int f = 0; f < totalFrames; ++f)
+            for (int i = 0; i < 7; ++i)
+                PutF(out, frames[(static_cast<size_t>(f) * nb + b) * 7 + i]);
 
     *oss = std::move(out);
     *clips = std::move(outClips);

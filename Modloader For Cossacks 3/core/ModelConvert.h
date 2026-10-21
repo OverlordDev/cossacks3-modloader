@@ -55,19 +55,47 @@ namespace ModelConvert
 
     struct SkelStats { int verts = 0, tris = 0, bones = 0, frames = 0, clips = 0, blended = 0, skinnedMeshes = 0, meshes = 0, images = 0, colors = 0; };
 
+    // Как собрать клипы персонажа из чужих анимаций (скачанных, из Mixamo, из другого файла). Нужно только юниту:
+    // у анимированной части здания параметр не передают, и клипы идут как в файле.
+    struct AnimOptions
+    {
+        // Роль игры (walk, idle, attack, death) -> имя анимации в файле. Без учёта регистра: сначала точное совпадение,
+        // потом «содержит». Так «Armature|Running» работает как walk без переименования в Blender.
+        std::vector<std::pair<std::string, std::string>> roles;
+
+        // Анимации из ДРУГИХ .glb на том же скелете (Mixamo: персонаж отдельно, каждая анимация отдельным файлом).
+        // clip — под каким именем клип попадёт в игру (walk, idle, attack, death или любое своё), glb — содержимое файла,
+        // animation — какая анимация файла ("" — первая), label — как называть файл в сообщениях. Каналы переносятся на
+        // кости персонажа по ИМЕНАМ узлов, поэтому скелет в файле анимации должен быть тот же (имена костей совпадают).
+        struct Extra { std::string clip, glb, animation, label; };
+        std::vector<Extra> extra;
+
+        bool guessRoles = true; // роль угадывается по имени: run/jog -> walk, stand/breath -> idle, shoot/slash -> attack, die -> death
+        bool inPlace = true;    // убрать из ходьбы/бега/покоя смещение вперёд, запечённое в анимацию (движет юнита игра)
+        bool fallDeath = true;  // нет клипа смерти — достроить падение назад (иначе юнит «умирает» стоя)
+
+        std::vector<std::string> info; // ВЫХОД: что сделано (угаданные роли, убранный дрейф, падение) — для журнала
+    };
+
     // .glb -> .oss: скелет из скина glTF (Armature) и/или из анимированных узлов (анимация объектов), кадры запечены
     // с частотой 30 fps. part — та же часть, что у GlbToOsm: "" — вся модель (юнит), "anim"/"anim2" — анимированная
     // часть здания. Клипы — анимации файла (имена в нижнем регистре, "Armature|Walk" -> "walk"). Раскладка
     // текстуры (atlas) та же, что у GlbToOsm для этого .glb: UV частей здания совпадают.
     // scale — множитель размера (1 = метры Blender). notes — предупреждения для мододела.
+    // opt — настройки клипов персонажа (nullptr: клипы как в файле, без угадывания, дрейфа и падения).
     bool GlbToOss(const std::string& glb, const std::string& part, std::string* oss, std::vector<Clip>* clips,
                   Atlas* atlas, unsigned maxTexture, float scale, SkelStats* stats,
-                  std::vector<std::string>* notes, std::string* error);
+                  std::vector<std::string>* notes, std::string* error, AnimOptions* opt = nullptr);
 
     // Аварийный переключатель конвенции кадра кости. По умолчанию кватернион пишется сопряжённым (p' = R(q)ᵀ·p + t) —
     // так выведено из 335 родных .oss. Если в игре суставы вращаются в обратную сторону, content.lua: frames = "direct"
     // пишет обычный кватернион (p' = R(q)·p + t). Действует до следующего вызова (Content сбрасывает после модели).
     void SetDirectFrames(bool direct);
+    // Поворот скелетной модели вокруг вертикали, градусы (против часовой, если смотреть сверху). Нужен, когда модель в
+    // файле смотрит не туда, куда у игры «вперёд» (−Y): в .glb лицо видно только в текстуре, угадать нельзя.
+    // Поворачивает вершины и кадры анимации одной и той же матрицей. 0 — не поворачивать. Действует на GlbToOss и GlbToOsm
+    // (при 0 статичная модель получается побитово такой же, как раньше).
+    void SetYaw(double degrees);
 
     // Клипы -> текст .aaf (§4 MODEL_FORMATS.md) и обратно: имена анимаций из готового .aaf.
     std::string ClipsToAaf(const std::vector<Clip>& clips);

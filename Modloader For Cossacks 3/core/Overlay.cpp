@@ -3,10 +3,15 @@
 #include "Hooks.h"
 #include "Overlay.h"
 #include "GraphicsTab.h"
+#include "AudioTab.h"
+#include "LobbyApi.h"
+#include "Gizmo.h"
+#include "GizmoTab.h"
 #include "Console.h"
 #include "FrameStats.h"
 #include "LuaHost.h"
 #include "WebUi.h"
+#include "WndChain.h"
 
 #include "imgui.h"
 #include "imgui_impl_opengl2.h"
@@ -19,6 +24,7 @@
 #include <fstream>
 #include <filesystem>
 #include <map>
+#include <mutex>
 
 #pragma comment(lib, "opengl32.lib")
 
@@ -45,9 +51,12 @@ namespace
 
     bool g_initialized = false;
     bool g_open = false;
+    // Запросы «открыть/закрыть меню» из кода: пишет любой поток, читает кадр.
+    std::mutex g_requestMutex;
+    int g_menuRequest = 0; // 0 — нет, 1 — открыть, 2 — закрыть
+    std::string g_requestTab;
+    std::string g_forceTab; // вкладка, которую надо выбрать в ближайшем кадре меню
     std::atomic<HWND> g_hwnd = nullptr; // читается из потока модлоадера (RenderWindow)
-    WNDPROC g_origProc = nullptr;
-    bool g_unicode = false;
     std::string g_iniPath;
 
     std::atomic<bool> g_shutdownRequested = false;
@@ -95,9 +104,26 @@ namespace
         return CallNextHookEx(g_msgHook, code, wp, lp);
     }
 
+    LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
+    // Цепочка окна (WndChain.h): на одном окне с нами сидит ScriptRunner — в каком порядке, зависит от того,
+    // кто раньше увидел окно, поэтому «следующая» процедура хранится на каждое окно, а не в одной переменной.
+    WndChain::Hook g_chain(WndProc);
+    std::atomic<bool> g_loopLogged = false;
+
     LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         Hooks::InFlight inFlight;
+        if (g_chain.Probe(msg, lp))
+            return 1; // зонд Attach: «наша процедура ещё в цепочке?»
+        WndChain::Reentry depth(g_chain, wnd, msg, wp, lp);
+        if (depth.TooDeep())
+        {
+            const bool relinked = g_chain.Repair(wnd);
+            if (!g_loopLogged.exchange(true))
+                LOG_ERROR("Overlay: the window procedure chain of %p loops back to itself — recursion cut%s", wnd,
+                          relinked ? ", re-linked to the procedure the window had before us" : ", could not be re-linked");
+            return WndChain::Fallback(wnd, msg, wp, lp);
+        }
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
             ++g_keysIn;
         else if (msg == WM_CHAR)
@@ -117,33 +143,20 @@ namespace
             if (IsMouseMessage(msg) || (IsKeyboardMessage(msg) && ImGui::GetIO().WantCaptureKeyboard))
                 return msg == WM_SETCURSOR ? TRUE : 0;
         }
-        return g_unicode ? CallWindowProcW(g_origProc, wnd, msg, wp, lp) : CallWindowProcA(g_origProc, wnd, msg, wp, lp);
-    }
-
-    LONG_PTR CurrentProc(HWND hwnd, bool unicode)
-    {
-        return unicode ? GetWindowLongW(hwnd, GWL_WNDPROC) : GetWindowLongA(hwnd, GWL_WNDPROC);
+        return g_chain.Next(wnd, msg, wp, lp);
     }
 
     void RestoreWndProc()
     {
         HWND hwnd = g_hwnd.load();
-        if (!hwnd || !g_origProc)
+        if (!hwnd)
             return;
-        // Как ScriptRunner: снимаем, только если поверх нас никто не встал
-        // (игра пересоздаёт окна, CEF/оверлей Steam тоже хукят WndProc).
-        // Чужую процедуру трогать нельзя — оставим как есть, но отчитаемся.
-        if (CurrentProc(hwnd, g_unicode) != reinterpret_cast<LONG_PTR>(WndProc))
-        {
-            LOG_WARN("Overlay: WndProc of %p is no longer ours — not touching it", hwnd);
-            g_origProc = nullptr;
-            return;
-        }
-        if (g_unicode)
-            SetWindowLongW(hwnd, GWL_WNDPROC, reinterpret_cast<LONG>(g_origProc));
-        else
-            SetWindowLongA(hwnd, GWL_WNDPROC, reinterpret_cast<LONG>(g_origProc));
-        g_origProc = nullptr;
+        // Снимаемся, только если поверх нас никто не встал (игра пересоздаёт окна, CEF/оверлей Steam тоже хукят
+        // WndProc). Чужую процедуру трогать нельзя: наша остаётся в цепочке «спящей» и пересылает сообщения дальше —
+        // её «следующая» хранится на этом окне, так что смена окна ей не вредит. Поверх нас обычно ScriptRunner,
+        // он снимается позже (Loader), и тогда Overlay::ReleaseWindow() снимет нас.
+        if (!g_chain.Detach(hwnd))
+            LOG_WARN("Overlay: WndProc of %p is no longer on top — not touching it (will retry after the others let go)", hwnd);
     }
 
     bool GameInForeground()
@@ -195,10 +208,7 @@ namespace
         ImGui_ImplOpenGL2_Init();
 
         g_hwnd = hwnd;
-        g_unicode = IsWindowUnicode(hwnd) != FALSE;
-        g_origProc = reinterpret_cast<WNDPROC>(g_unicode
-            ? SetWindowLongW(hwnd, GWL_WNDPROC, reinterpret_cast<LONG>(WndProc))
-            : SetWindowLongA(hwnd, GWL_WNDPROC, reinterpret_cast<LONG>(WndProc)));
+        g_chain.Attach(hwnd);
         g_initialized = true;
         LOG_INFO("Overlay: ready on render window %p — press Insert in game to open the menu", hwnd);
     }
@@ -242,10 +252,29 @@ namespace
         }
     }
 
+    // Каталог и установка модов с GitHub: страница встроенного компонента modhub (builtin/modhub/web/hub.html).
+    void OpenModHub()
+    {
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::filesystem::path page = std::filesystem::path(exe).parent_path() / L"modloader" / L"builtin" / L"modhub" /
+                                     L"web" / L"hub.html";
+        if (WebUi::Available() && std::filesystem::exists(page))
+            WebUi::RequestOpen(page.string());
+        else
+            LOG_WARN("Mod Hub: page not found or CEF is not installed (%s)", page.string().c_str());
+    }
+
     void DrawModsTab()
     {
         auto mods = LuaHost::Mods();
 
+        if (ImGui::Button("Mod Hub"))
+        {
+            OpenModHub();
+            g_open = false; // меню закрываем: страница займёт экран
+        }
+        ImGui::SameLine();
         if (ImGui::Button("Reload Lua mods"))
             LuaHost::Reload();
         ImGui::SameLine();
@@ -322,17 +351,41 @@ namespace
             ImGui::TextDisabled("Insert - close menu   |   %.0f FPS", ImGui::GetIO().Framerate);
             if (ImGui::BeginTabBar("tabs"))
             {
-                if (ImGui::BeginTabItem("Mods"))
+                auto tabFlags = [](const char* name) {
+                    return g_forceTab == name ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+                };
+                if (ImGui::BeginTabItem("Mods", nullptr, tabFlags("Mods")))
                 {
                     DrawModsTab();
                     ImGui::EndTabItem();
                 }
-                if (ImGui::BeginTabItem("Graphics"))
+                if (ImGui::BeginTabItem("Graphics", nullptr, tabFlags("Graphics")))
                 {
                     GraphicsTab::Draw();
                     ImGui::EndTabItem();
                 }
+                if (ImGui::BeginTabItem("Light", nullptr, tabFlags("Light")))
+                {
+                    GraphicsTab::DrawLights();
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Audio", nullptr, tabFlags("Audio")))
+                {
+                    AudioTab::Draw();
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Lobby", nullptr, tabFlags("Lobby")))
+                {
+                    LobbyApi::DrawTab();
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Debug", nullptr, tabFlags("Debug")))
+                {
+                    GizmoTab::Draw();
+                    ImGui::EndTabItem();
+                }
                 ImGui::EndTabBar();
+                g_forceTab.clear(); // выбор вкладки действует один кадр
             }
         }
         ImGui::End();
@@ -419,6 +472,9 @@ namespace
             }
         }
 
+        // Подписи гизмо (имена, радиусы) — поверх кадра, под меню.
+        Gizmo::DrawLabels(ImGui::GetBackgroundDrawList());
+
         if (g_open)
             DrawUi();
         ImGui::Render();
@@ -444,15 +500,27 @@ namespace
 
 namespace
 {
-    struct Capture { std::string path; int x, y, w, h; };
+    struct Capture { std::string path; int x, y, w, h; bool overlay; };
     std::vector<Capture> g_captures; // только главный поток игры (Lua и кадр — там же)
 
-    void RunCaptures()
+    // overlay = false — снимки «чистой» игры (до страницы и меню), true — снимки вместе с ними.
+    void RunCaptures(bool overlay)
     {
         if (g_captures.empty())
             return;
         std::vector<Capture> list;
-        list.swap(g_captures);
+        for (auto it = g_captures.begin(); it != g_captures.end();)
+        {
+            if (it->overlay == overlay)
+            {
+                list.push_back(*it);
+                it = g_captures.erase(it);
+            }
+            else
+                ++it;
+        }
+        if (list.empty())
+            return;
         GLint vp[4] = {};
         glGetIntegerv(GL_VIEWPORT, vp);
         for (const Capture& c : list)
@@ -495,7 +563,26 @@ namespace
 void Overlay::QueueCapture(const std::string& path, int x, int y, int w, int h)
 {
     if (g_captures.size() < 16)
-        g_captures.push_back({ path, x, y, w, h });
+        g_captures.push_back({ path, x, y, w, h, false });
+}
+
+void Overlay::QueueCaptureWithOverlay(const std::string& path, int x, int y, int w, int h)
+{
+    if (g_captures.size() < 16)
+        g_captures.push_back({ path, x, y, w, h, true });
+}
+
+void Overlay::OpenMenu(const char* tab)
+{
+    std::lock_guard<std::mutex> lock(g_requestMutex);
+    g_menuRequest = 1;
+    g_requestTab = tab ? tab : "";
+}
+
+void Overlay::CloseMenu()
+{
+    std::lock_guard<std::mutex> lock(g_requestMutex);
+    g_menuRequest = 2;
 }
 
 void Overlay::OnSwapBuffers(HDC dc)
@@ -544,15 +631,25 @@ void Overlay::OnSwapBuffers(HDC dc)
         ImGui_ImplWin32_Shutdown();
         ImGui_ImplWin32_Init(window);
         g_hwnd = window;
-        g_unicode = IsWindowUnicode(window) != FALSE;
-        g_origProc = reinterpret_cast<WNDPROC>(g_unicode
-            ? SetWindowLongW(window, GWL_WNDPROC, reinterpret_cast<LONG>(WndProc))
-            : SetWindowLongA(window, GWL_WNDPROC, reinterpret_cast<LONG>(WndProc)));
+        g_chain.Attach(window); // и если игра вернулась на окно, где мы спим под чужой процедурой, — петли не будет
         LOG_INFO("Overlay: render window changed %p -> %p", old, window);
     }
 
     GraphicsTab::Tick();
-    RunCaptures(); // до страницы и меню: в снимке — только картинка игры
+    AudioTab::Tick();
+    Gizmo::Update();
+    RunCaptures(false); // до страницы и меню: в снимке — только картинка игры
+    {
+        std::lock_guard<std::mutex> lock(g_requestMutex);
+        if (g_menuRequest == 1)
+        {
+            g_open = true;
+            g_forceTab = g_requestTab;
+        }
+        else if (g_menuRequest == 2)
+            g_open = false;
+        g_menuRequest = 0;
+    }
 
     // Веб-слой рисуется под меню модлоадера: оно должно оставаться сверху.
     WebUi::OnFrame(g_hwnd.load());
@@ -566,10 +663,12 @@ void Overlay::OnSwapBuffers(HDC dc)
 
     // Бинды клиентских Lua-скриптов: только когда играют, а не работают с меню.
     LuaHost::PollInput(!g_open && GameInForeground());
+    LuaHost::OnFrame(); // покадровая работа api-модулей (аудио: музыка, голоса вокруг объектов)
 
-    bool draw = g_open || WebUi::HasFrame();
+    bool draw = g_open || WebUi::HasFrame() || Gizmo::WantsOverlay();
     if (draw)
         RenderFrame();
+    RunCaptures(true); // снимки вместе со страницей и меню
 
     // Диагностика веб-слоя: пока страница открыта, раз в 3 с — сколько кадров игра показала и
     // сколько из них мы накрыли страницей. Так видно, когда игра рисует мимо нашего хука.
@@ -615,6 +714,12 @@ void Overlay::OnSwapBuffers(HDC dc)
         lastReport = now;
         swaps = drawn = 0;
     }
+}
+
+bool Overlay::ReleaseWindow()
+{
+    RestoreWndProc();       // текущее окно
+    return g_chain.Release(); // и все остальные, где мы остались под чужой процедурой
 }
 
 void Overlay::Shutdown()

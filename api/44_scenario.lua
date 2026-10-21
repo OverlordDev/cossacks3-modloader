@@ -59,11 +59,18 @@ local function num(v, name)
     return n
 end
 
+-- Игровое время (секунды): одинаково на всех машинах. os.clock() здесь нельзя —
+-- это часы процесса, в сетевой партии сроки истекли бы в разное время (рассинхрон).
+local waveSeq = 0
+local function gnow()
+    return tonumber(native.GetGameTime()) or 0
+end
+
 local function ensureTick()
     if sub then return end
     sub = events.on("game.tick", function()
         if not game.isInGame() then return end
-        local now = os.clock()
+        local now = gnow()
         for id, w in pairs(waves) do
             if now >= w.at then
                 waves[id] = nil
@@ -97,7 +104,7 @@ function scenario.objective(id, spec)
     needLogic("objective")
     if type(id) ~= "string" or id == "" then error("scenario.objective: bad id", 2) end
     if type(spec) ~= "table" then error("scenario.objective: spec table required", 2) end
-    if spec.type == 'survive' then spec.deadline = os.clock() + num(spec.seconds or 60, 'seconds') end
+    if spec.type == 'survive' then spec.deadline = gnow() + num(spec.seconds or 60, 'seconds') end
     objectives[id] = spec
     ensureTick()
     return id
@@ -143,8 +150,9 @@ function scenario.wave(spec)
     if type(spec) ~= "table" or type(spec.units) ~= "table" then
         error("scenario.wave: pass { delay=, units=, race=, x=, z= }", 2)
     end
-    local id = "wave" .. tostring(os.clock())
-    waves[id] = { at = os.clock() + num(spec.delay or 0, "delay"), units = spec.units,
+    waveSeq = waveSeq + 1
+    local id = "wave" .. tostring(waveSeq)
+    waves[id] = { at = gnow() + num(spec.delay or 0, "delay"), units = spec.units,
                   race = spec.race or "ukr", x = num(spec.x, "x"), z = num(spec.z, "z"),
                   player = spec.player or 1, onSpawn = spec.onSpawn }
     ensureTick()

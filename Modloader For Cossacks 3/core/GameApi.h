@@ -22,6 +22,7 @@ namespace GameApi
         constexpr uintptr_t TimeLog                      = 0x60DC98; // procedure TimeLog(const msg: String)
         constexpr uintptr_t GetBuildVersion              = 0x60EADC; // function GetBuildVersion: String
         constexpr uintptr_t StateMachineGetGUISMHandle   = 0x6C4B00; // function StateMachineGetGUISMHandle: Integer
+        constexpr uintptr_t StateMachineGetMapSMHandle   = 0x6C4AF0; // function StateMachineGetMapSMHandle: Integer (NativesTable.inc)
         constexpr uintptr_t StateMachineStateAdd         = 0x6C3A50; // procedure (handle; state: String) — создаёт state без поиска
         constexpr uintptr_t StateMachineStateAddCodeLine = 0x6C3A80; // procedure (handle; state, codeline: String) — создаёт state при отсутствии
         constexpr uintptr_t StateMachineExecuteState     = 0x6C3C08; // procedure (handle; state: String; taghandle: Integer) — компилирует при первом запуске

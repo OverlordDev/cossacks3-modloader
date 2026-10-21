@@ -104,13 +104,29 @@ def slerp(a, b, u):
     return r / np.linalg.norm(r)
 
 
-def sample(times, values, interp, u_time, is_quat):
+def sample(times, values, interp, u_time, is_quat, period=0.0):
     n = len(times)
     step = 3 if interp == "CUBICSPLINE" else 1
 
     def val(i, which=1):
         return values[i * step + (which if step == 3 else 0)]
 
+    if period > 0 and n >= 2:
+        # зацикленный клип без замыкающего дубля: после последнего ключа — плавно к первому ключу СЛЕДУЮЩЕГО оборота
+        # (он наступает через period после первого)
+        if u_time < times[0]:
+            u_time += period
+        if u_time > times[-1]:
+            gap = times[0] + period - times[-1]
+            u = min(1.0, (u_time - times[-1]) / gap) if gap > 1e-12 else 0.0
+            a, b = np.array(val(n - 1), float), np.array(val(0), float)
+            if interp == "STEP":
+                r = a
+            elif is_quat:
+                r = slerp(a, b, u)
+            else:
+                r = (1 - u) * a + u * b
+            return r / np.linalg.norm(r) if is_quat else r
     if u_time <= times[0] or n == 1:
         r = val(0)
     elif u_time >= times[-1]:
@@ -153,14 +169,14 @@ class Scene:
                               accessor(js, binary, s["input"])[:, 0], accessor(js, binary, s["output"])))
             self.anims.append((a.get("name", ""), chans))
 
-    def world(self, anim, t):
+    def world(self, anim, t, period=0.0):
         local = {}
         for i, n in enumerate(self.nodes):
             trs, mat = node_trs(n)
             local[i] = {"m": mat, "t": None if trs is None else [np.array(trs[0], float), np.array(trs[1], float), np.array(trs[2], float)]}
         if anim is not None:
             for node, path, interp, times, values in anim[1]:
-                v = sample(times, values, interp, t, path == "rotation")
+                v = sample(times, values, interp, t, path == "rotation", period)
                 slot = local[node]
                 if slot["t"] is None:  # узел с matrix: разложим для анимации
                     m = slot["m"]
@@ -209,8 +225,11 @@ def collect(scene, part):
     return verts
 
 
-def expected_positions(scene, verts, anim, t, scale, dominant_only):
-    W = scene.world(anim, t)
+YAW = 0.0  # --yaw <градусы>: поворот вокруг вертикали, как ModelConvert::SetYaw
+
+
+def expected_positions(scene, verts, anim, t, scale, dominant_only, period=0.0):
+    W = scene.world(anim, t, period)
     out = np.zeros((len(verts), 3))
     for i, v in enumerate(verts):
         p = np.append(v["p"], 1.0)
@@ -224,7 +243,9 @@ def expected_positions(scene, verts, anim, t, scale, dominant_only):
                 infl = [(1.0, infl[0][1])]
             tot = sum(w for w, _ in infl)
             q = sum(w * (W[joints[j]] @ (v["ibm"][j] @ p))[:3] for w, j in infl) / tot
-        out[i] = [q[0] * scale, -q[2] * scale, q[1] * scale]  # (x, -z, y)
+        gx, gy, gz = q[0] * scale, -q[2] * scale, q[1] * scale  # (x, -z, y)
+        c, sn = math.cos(math.radians(YAW)), math.sin(math.radians(YAW))
+        out[i] = [c * gx - sn * gy, sn * gx + c * gy, gz]
     return out
 
 
@@ -249,6 +270,11 @@ def signed_volume(m):
 
 
 def main():
+    global YAW
+    if "--yaw" in sys.argv:
+        k = sys.argv.index("--yaw")
+        YAW = float(sys.argv[k + 1])
+        del sys.argv[k:k + 2]
     glb, oss, aaf = sys.argv[1:4]
     part = sys.argv[4] if len(sys.argv) > 4 else ""
     scale = float(sys.argv[5]) if len(sys.argv) > 5 else 1.0
@@ -313,15 +339,37 @@ def main():
             print("clip %-8s %3d..%3d: no glTF animation with this name (a filled clip?) — skipped" % (name, first, last))
             continue
         anim = cand[0]
-        dur = max((c[3][-1] for c in anim[1]), default=0.0)
+        # --- время клипа (правила MODEL_FORMATS.md §9), пересчитанные здесь независимо от конвертера ---
+        chans = anim[1]
+        end = max((c[3][-1] for c in chans), default=0.0)
+        animated = [c for c in chans if len(c[3]) >= 3]  # каналы-«константы» (2 ключа) начало клипа не двигают
+        begin = (min(c[3][0] for c in animated) if animated else min((c[3][0] for c in chans), default=0.0))
+        span = end - begin
+        steps = math.ceil(span * 30 - 1e-3)  # допуск 1e-3 кадра: времена ключей float32 (1.3333334 вместо 1.3333333)
+        nframes = last - first + 1
+        closed = False
+        if steps >= 2:  # последний кадр = первому: в клипе нет повторного кадра
+            closed = np.abs(expected_positions(scene, verts, anim, begin, scale, True)
+                            - expected_positions(scene, verts, anim, end, scale, True)).max() < 1e-4
+        period = 0.0
+        if not closed and steps >= 2 and name.startswith(("walk", "idle", "run")):
+            gaps = sorted(c[3][1] - c[3][0] for c in animated) or [1 / 30]
+            period = span + min(max(gaps[len(gaps) // 2], 1 / 120), 1.0)  # цикл без замыкающего дубля: период = размах + шаг ключей
+            want = max(2, int(period * 30 + 0.5))
+        else:
+            want = steps + 1 - (1 if closed else 0)
+        if nframes != want:
+            problems.append("clip %s has %d frames, the rules give %d (begin %.4f, end %.4f, %s)"
+                            % (name, nframes, want, begin, end, "looped by period" if period else "closed loop" if closed else "one-shot"))
         worst, wb = 0.0, 0.0
         for f in range(first, last + 1):
-            t = min((f - first) / 30.0, dur)
-            exp = expected_positions(scene, verts, anim, t, scale, True)   # одной костью — как игра
+            k = f - first
+            t = begin + k * period / nframes if period else min(begin + k / 30.0, end)
+            exp = expected_positions(scene, verts, anim, t, scale, True, period)   # одной костью — как игра
             act = actual_positions(m, f)
             err = np.abs(exp - act).max(axis=1)
             worst = max(worst, err[~blend].max() if (~blend).any() else 0)
-            full = expected_positions(scene, verts, anim, t, scale, False)  # честный скиннинг Blender
+            full = expected_positions(scene, verts, anim, t, scale, False, period)  # честный скиннинг Blender
             if blend.any():
                 wb = max(wb, np.abs(full - act).max(axis=1)[blend].max())
         print("clip %-8s %3d..%3d (%2d frames): max error of single-bone poses %.2e; blended vertices vs true skinning up to %.3f"

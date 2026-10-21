@@ -1,7 +1,9 @@
 -- pathfind — запросы поиска пути: БПЛА, колонны, время прибытия, отладка застреваний.
 --
 -- Только запросы (мир не меняют): работают на server/shared и на client.
--- Вне партии нативы падают.
+-- Вне партии нативы падают. Защита: проверка партии, числовых аргументов и живости
+-- объекта до натива (иначе краш в движке); падение натива не бросает исключение,
+-- а возвращает nil, "причина" — проверяйте второй результат.
 --
 --   local rc = pathfind.calculate(h, x, z)   -- синхронный поиск пути юнита к точке
 --   local rc = pathfind.calculateAdv(h, x, z, { clear = true, depth = 200 })
@@ -36,16 +38,28 @@ local function inGame(where)
     end
 end
 
+-- Объект должен быть жив: pathfind-нативы на мёртвом/освобождённом хендле падают
+-- внутри движка (SEH ловит, но состояние игры после этого ненадёжно). Проверяем
+-- ДО натива через objects.alive (IsGameObjectByHandle + список уничтоженных).
 local function live(h, where)
-    if objects and objects.alive and not objects.alive(h) then
-        error("pathfind." .. where .. ": object handle is dead", 3)
+    if not (objects and objects.alive) then
+        error("pathfind." .. where .. ": objects.alive is unavailable, refusing to call native", 3)
+    end
+    if not objects.alive(h) then
+        error("pathfind." .. where .. ": object handle " .. tostring(h) .. " is dead or invalid", 3)
     end
     return h
 end
 
-local function nativeCall(fn, ...)
+-- Вызов натива под pcall. Нет натива -> понятная ошибка; падение натива -> nil, "текст".
+local function nativeCall(name, ...)
+    -- native наполняется лениво через __index, rawget тут не годится
+    local okGet, fn = pcall(function() return native[name] end)
+    if not okGet or type(fn) ~= "function" then
+        return nil, "native " .. name .. " is not available in this build"
+    end
     local ok, a, b, c = pcall(fn, ...)
-    if not ok then return nil, tostring(a) end
+    if not ok then return nil, "native " .. name .. " failed: " .. tostring(a) end
     return a, b, c
 end
 
@@ -54,7 +68,7 @@ end
 function pathfind.calculate(h, x, z, useClear)
     inGame("calculate")
     h = live(checkHandle(h, "calculate"), "calculate")
-    return nativeCall(native.GameObjectCalcPathByHandle, h,
+    return nativeCall("GameObjectCalcPathByHandle", h,
         num(x, "x"), num(z, "z"), false, useClear ~= false)
 end
 
@@ -68,11 +82,11 @@ function pathfind.calculateAdv(h, x, z, opts)
     if type(opts) ~= "table" then error("pathfind.calculateAdv: opts must be a table", 2) end
     local depth = math.tointeger(tonumber(opts.depth or 0)) or 0
     if opts.fromX ~= nil or opts.fromZ ~= nil then
-        return nativeCall(native.GameObjectCalcPathExtByHandle, h, num(opts.fromX, "fromX"),
+        return nativeCall("GameObjectCalcPathExtByHandle", h, num(opts.fromX, "fromX"),
             num(opts.fromZ, "fromZ"), num(x, "x"), num(z, "z"),
             false, opts.clear ~= false)
     end
-    return nativeCall(native.GameObjectCalcPathAdvByHandle, h, num(x, "x"), num(z, "z"),
+    return nativeCall("GameObjectCalcPathAdvByHandle", h, num(x, "x"), num(z, "z"),
         false, opts.clear ~= false, 0, 0, depth, "", false)
 end
 
@@ -81,7 +95,7 @@ end
 -- irregular=true — считать через нерегулярную сетку (точнее, медленнее).
 function pathfind.distance(x1, z1, x2, z2, irregular)
     inGame("distance")
-    return native.TopologyGetPathDistance(num(x1, "x1"), num(z1, "z1"),
+    return nativeCall("TopologyGetPathDistance", num(x1, "x1"), num(z1, "z1"),
         num(x2, "x2"), num(z2, "z2"), irregular == true)
 end
 
@@ -89,5 +103,5 @@ end
 -- Группа (хендл группы, не юнита) закончила считать путь.
 function pathfind.groupReady(grHandle)
     inGame("groupReady")
-    return native.GroupGetFindPathByHandle(checkHandle(grHandle, "groupReady"))
+    return nativeCall("GroupGetFindPathByHandle", checkHandle(grHandle, "groupReady"))
 end

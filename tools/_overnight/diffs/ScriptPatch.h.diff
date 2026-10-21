@@ -1,0 +1,46 @@
+--- step2/core/ScriptPatch.h	2026-10-08 21:33:23.741910300 +0300
++++ "../../Modloader For Cossacks 3/core/ScriptPatch.h"	2026-10-08 21:36:29.741880400 +0300
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <string>
++#include <vector>
+ 
+ // Патчи скриптов игры (data/scripts/lib/*.script и любых других текстовых файлов) при загрузке.
+ //
+@@ -41,4 +42,35 @@
+     // Встроенные правки модлоадера для файла (key — "data\scripts\lib\unit.script"); пусто — нет.
+     // Каждая вставка — отдельная строка с 'ML:', поэтому контрольная сумма лобби их не видит.
+     std::string Builtin(const std::string& key);
++
++    // Блок патча, который не лёг (нет функции, нет текста-якоря, неизвестная команда). Копится за всё время
++    // работы: консоль (.patches) и Lua (game.patchFailures) показывают список, лог — по одной строке на блок.
++    struct Failure
++    {
++        std::string who;        // "мод/путь файла"; "modloader/..." — встроенный патч
++        int line = 0;           // строка блока в файле патча
++        std::string cmd, arg;   // @команда и её аргумент (для @find — начало искомого текста)
++        std::string why;
++        bool builtin = false;   // патч самого модлоадера (события, сохранения)
++        bool generated = false; // сгенерирован из content.lua мода
++        std::string effect;     // что перестанет работать (только для встроенных)
++    };
++    std::vector<Failure> Failures();
++
++    // Сколько блоков не легло в ЭТОМ потоке за всё время (builtinOnly — только встроенных) — Assets::Build
++    // берёт разность до/после файла.
++    int FailedBlocks(bool builtinOnly = false);
++
++    // Файл key собран: failedHere блоков не легло, из них builtinFailed встроенных; hadBuiltin — среди патчей
++    // были встроенные. Сравнивает сборку игры с той, на которой встроенные патчи файла в последний раз ложились
++    // чисто (modloader/patch_state.txt), и пишет в лог, обновлялась ли игра.
++    void OnFileBuilt(const std::string& key, bool hadBuiltin, int failedHere, int builtinFailed);
++
++    // Идентификатор сборки игры: размер и время изменения cossacks.exe (версия игры для нативов в момент
++    // сборки кеша ещё недоступна — скриптовый движок не создан).
++    std::string GameBuildId();
++    // Версия игры из GetBuildVersion — когда станет известна (для отчёта).
++    void NoteGameVersion(const std::string& version);
++
++    void PrintReport(); // в консоль (.patches)
+ }

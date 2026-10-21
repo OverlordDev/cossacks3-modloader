@@ -1,0 +1,15 @@
+--- tools/_overnight/step6/core/StoreApi.cpp	2026-10-08 22:11:33.893350300 +0300
++++ "Modloader For Cossacks 3/core/StoreApi.cpp"	2026-10-08 22:12:04.257544800 +0300
+@@ -189,9 +189,10 @@
+         const char* text = luaL_checklstring(L, 1, &len);
+         if (len > (16u << 20))
+             return Fail(L, "json: text is too large");
+-        JsonLua::Json j = JsonLua::Json::parse(text, text + len, nullptr, false);
++        std::string why;
++        JsonLua::Json j = JsonLua::ParseSafe(std::string(text, len), 16u << 20, JsonLua::kMaxDepth, &why);
+         if (j.is_discarded())
+-            return Fail(L, "json: invalid JSON");
++            return Fail(L, ("json: " + why).c_str());
+         JsonLua::ToLua(L, j);
+         return 1;
+     }

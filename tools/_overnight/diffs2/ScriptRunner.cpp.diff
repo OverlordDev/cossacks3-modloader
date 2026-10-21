@@ -1,0 +1,118 @@
+--- tools/_overnight/step6/core/ScriptRunner.cpp	2026-10-08 22:11:33.897410200 +0300
++++ "Modloader For Cossacks 3/core/ScriptRunner.cpp"	2026-10-08 22:19:24.157667400 +0300
+@@ -6,8 +6,10 @@
+ #include "Console.h"
+ #include "Engine.h"
+ #include "Events.h"
++#include "Game.h"
+ #include "Overlay.h"
+ 
++#include "SafeRun.h"
+ #include "Text.h"
+ 
+ #include <mutex>
+@@ -193,22 +195,38 @@
+         };
+ 
+         int found = 0;
+-        g_swallow = true; // пробные компиляции пишут "Compile script error: ModLoader.Diag" — это шум
++        struct Swallow // пробные компиляции пишут "Compile script error: ModLoader.Diag" — это шум
++        {
++            Swallow() { g_swallow = true; }
++            ~Swallow() { g_swallow = false; }
++        } swallow;
+         if (compilePrefix(lines.size()))
+             *why = "the code compiles in the diagnostic state - the failure depends on the state it runs in";
+         else
+             for (size_t k = 1; k <= lines.size() && !found; ++k)
+                 if (!compilePrefix(k))
+                     found = static_cast<int>(k);
+-        g_swallow = false;
+         clear();
+         return found;
+     }
+ 
++    // Пробные компиляции (FindFailingLine) — только когда они не могут задеть игру:
++    //  * state machine интерфейса (GUI), НЕ карты: ModLoader.Diag — лишнее состояние в машине, а состояния машины
++    //    партии у машин сетевой игры должны совпадать (в тесте рассинхронов это был бы чужой для чистой партии след);
++    //  * либо одиночная игра/меню, либо режим разработчика (dev.txt). В сети у обычного игрока мы только печатаем
++    //    код и сообщения движка.
++    // Сами пробы лишь компилируют (ничего не исполняют и не меняют переменные игры), GUI-машина у каждого компьютера
++    // своя и в lockstep не участвует — но в сети это не проверено, поэтому по умолчанию выключено.
++    bool ProbeAllowed(bool guiMachine)
++    {
++        return guiMachine && (Console::Dev() || Game::Mode() == Game::LanMode::Offline);
++    }
++
+     // Печатает отчёт и возвращает одну строку для сообщения об ошибке в Lua.
+     //   shown    — код как его написал автор (для вывода); compiled — то, что ушло в движок (после ML_ARG/ML_RET).
+     std::string ReportCompileFailure(uint8_t* sm, const std::string& stateName, const std::vector<std::string>& shown,
+-                                     const std::vector<std::string>& compiled, const std::vector<std::string>& engine)
++                                     const std::vector<std::string>& compiled, const std::vector<std::string>& engine,
++                                     bool probeAllowed)
+     {
+         // Префикс "Pascal:" а не "ScriptRunner" — иначе строка уходит в служебный шум и не попадает в modloader.log.
+         LOG_ERROR("Pascal: script does not compile: state '%s' in %s", stateName.c_str(), SmLabel(sm).c_str());
+@@ -223,7 +241,11 @@
+             LOG_ERROR("Pascal:   %3d| %s", static_cast<int>(i + 1), shown[i].c_str());
+ 
+         std::string why;
+-        int line = FindFailingLine(sm, compiled, &why);
++        int line = 0;
++        if (probeAllowed)
++            line = FindFailingLine(sm, compiled, &why);
++        else
++            why = "not done: test compilations run only for the interface state machine in offline games or with dev.txt";
+         std::string summary = "state '" + stateName + "' does not compile";
+         if (line > 0)
+         {
+@@ -328,7 +350,7 @@
+                 std::lock_guard lock(g_statsMutex);
+                 g_stats.compileFailures += 1;
+             }
+-            ReportCompileFailure(sm, stateName, lines, lines, engine);
++            ReportCompileFailure(sm, stateName, lines, lines, engine, ProbeAllowed(true));
+         }
+     }
+ 
+@@ -345,15 +367,24 @@
+         if (batch.empty())
+             return;
+ 
+-        g_running = true;
++        // Флаг сбрасывается деструктором, а исключение задания ловится на месте: иначе одно упавшее задание
++        // оставляло g_running = true, и Pump больше никогда ничего не исполнял (очередь молча копилась).
++        struct Running
++        {
++            Running() { g_running = true; }
++            ~Running() { g_running = false; }
++        } running;
+         for (const auto& job : batch)
+         {
+-            if (job.fn)
+-                job.fn();
+-            else
+-                Execute(job.lines);
++            std::string why;
++            if (!RunGuarded([&] {
++                    if (job.fn)
++                        job.fn();
++                    else
++                        Execute(job.lines);
++                }, &why))
++                LOG_ERROR("ScriptRunner: a queued job threw an exception (%s) — skipped, the queue goes on", why.c_str());
+         }
+-        g_running = false;
+     }
+ 
+     // Код исполняется в главном VCL-потоке игры (там же работают скрипты): подменяем оконную процедуру
+@@ -616,7 +647,8 @@
+         {
+             std::string text = ReplaceAll(ReplaceAll(code, "ML_ARG", "DScriptGetgDbgString0"),
+                                           "ML_RET(", "DScriptSetgDbgString0('ML:ret:' + ");
+-            std::string summary = ReportCompileFailure(sm, it->second, SplitLines(code), SplitLines(text), engine);
++            std::string summary = ReportCompileFailure(sm, it->second, SplitLines(code), SplitLines(text), engine,
++                                                       ProbeAllowed(kind == SmKind::Gui));
+             seen = g_failedSummary.emplace(failKey, summary).first;
+             std::lock_guard lock(g_statsMutex);
+             g_stats.failedTexts += 1;

@@ -36,10 +36,16 @@ local function num(v, name)
     return n
 end
 
+-- Игровое время (секунды): одинаково на всех машинах. os.clock() здесь нельзя —
+-- это часы процесса, в сетевой партии сроки истекли бы в разное время (рассинхрон).
+local function gnow()
+    return tonumber(native.GetGameTime()) or 0
+end
+
 local function ensureTick()
     if sub then return end
     sub = events.on("game.tick", function()
-        local now = os.clock()
+        local now = gnow()
         for i = #timers, 1, -1 do
             if now >= timers[i].at then
                 local fn = timers[i].fn
@@ -52,7 +58,7 @@ local function ensureTick()
 end
 
 local function after(delay, fn)
-    table.insert(timers, { at = os.clock() + (delay or 0), fn = fn })
+    table.insert(timers, { at = gnow() + (delay or 0), fn = fn })
     ensureTick()
 end
 
@@ -69,9 +75,11 @@ local function launch(sx, sy, sz, tx, ty, tz, weaponSid, seed)
     local code = string.format([[
 var sx, sy, sz, tx, ty, tz : Float;
 var wid : Integer;
+var wsid : String;
 sx := %.3f; sy := %.3f; sz := %.3f;
 tx := %.3f; ty := %.3f; tz := %.3f;
-wid := _weapon_GetWeaponIdBySID('%s');
+wsid := '%s';
+wid := _weapon_GetWeaponIdBySID(wsid);
 if wid >= 0 then
 _weapon_CreateProjectileByWeaponID(0, 0, False, sx, sy, sz, wid, tx, ty, tz, 0, 0, 0, %.4f);]],
         sx, sy, sz, tx, ty, tz, weaponSid, seed)

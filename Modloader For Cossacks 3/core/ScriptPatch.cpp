@@ -3,6 +3,10 @@
 #include "Console.h"
 #include "Text.h"
 
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
 #include <vector>
 
 namespace
@@ -168,19 +172,222 @@ namespace
     }
 }
 
+
+namespace
+{
+    std::mutex g_failMutex;
+    std::vector<ScriptPatch::Failure> g_failures;
+    std::set<std::string> g_failKeys;      // чтобы перечитывание кеша не плодило копии
+    thread_local int g_threadFailed = 0, g_threadBuiltinFailed = 0;
+    std::set<std::string> g_notedKeys;     // файлы, для которых уже сказано про версию игры
+    std::string g_gameVersion;
+
+    std::string Shorten(std::string s, size_t max)
+    {
+        s.erase(0, s.find_first_not_of(" \t"));
+        for (char& c : s)
+            if (c == '\r' || c == '\n' || c == '\t')
+                c = ' ';
+        if (s.size() > max)
+            s = s.substr(0, max) + "...";
+        return s;
+    }
+
+    // Что перестанет работать, если не лёг встроенный патч файла key (то, что вставляет Builtin).
+    std::string BuiltinEffect(const std::string& key)
+    {
+        if (key == "data\\scripts\\lib\\unit.script")
+            return "events unit.order / orders hook (and everything built on them) will not work";
+        if (key == "data\\scripts\\lib\\miscext2.script")
+            return "event unit.damage will not work";
+        if (key == "data\\scripts\\dmscript.global" || key == "data\\scripts\\dmscript.source")
+            return "savedata (mod data in saves) will not work";
+        return "modloader events may not work";
+    }
+
+    std::wstring StatePath()
+    {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring path = exe;
+        path.resize(path.find_last_of(L"\\/") + 1);
+        return path + L"modloader\\patch_state.txt";
+    }
+
+    // Сборка игры, на которой встроенные патчи файла в последний раз легли чисто: "clean=<файл>|<сборка>".
+    // Файл ведётся по каждому патчируемому файлу отдельно: чистая сборка одного не значит чистую другого.
+    std::mutex g_cleanMutex;
+    std::map<std::string, std::string> g_clean; // под g_cleanMutex
+    bool g_cleanLoaded = false;
+
+    void LoadClean()
+    {
+        if (g_cleanLoaded)
+            return;
+        g_cleanLoaded = true;
+        std::ifstream in(StatePath());
+        std::string line;
+        while (std::getline(in, line))
+        {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+                line.pop_back();
+            size_t bar = line.find('|');
+            if (line.rfind("clean=", 0) == 0 && bar != std::string::npos)
+                g_clean[line.substr(6, bar - 6)] = line.substr(bar + 1);
+        }
+    }
+
+    std::string LoadCleanId(const std::string& key)
+    {
+        std::lock_guard lock(g_cleanMutex);
+        LoadClean();
+        auto it = g_clean.find(key);
+        return it == g_clean.end() ? std::string() : it->second;
+    }
+
+    void SaveCleanId(const std::string& key, const std::string& id)
+    {
+        std::lock_guard lock(g_cleanMutex);
+        LoadClean();
+        g_clean[key] = id;
+        std::ofstream out(StatePath(), std::ios::trunc);
+        if (!out)
+            return;
+        out << "# game build on which the built-in script patches of each file last applied cleanly\n";
+        for (const auto& [k, v] : g_clean)
+            out << "clean=" << k << "|" << v << "\n";
+    }
+}
+
+std::string ScriptPatch::GameBuildId()
+{
+    static const std::string id = [] {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        WIN32_FILE_ATTRIBUTE_DATA data;
+        if (!GetFileAttributesExW(exe, GetFileExInfoStandard, &data))
+            return std::string("unknown");
+        SYSTEMTIME t;
+        FileTimeToSystemTime(&data.ftLastWriteTime, &t);
+        char buf[96];
+        snprintf(buf, sizeof(buf), "exe %lu bytes, modified %04d-%02d-%02d %02d:%02d", data.nFileSizeLow, t.wYear, t.wMonth,
+                 t.wDay, t.wHour, t.wMinute);
+        return std::string(buf);
+    }();
+    return id;
+}
+
+void ScriptPatch::NoteGameVersion(const std::string& version)
+{
+    std::lock_guard lock(g_failMutex);
+    g_gameVersion = version;
+}
+
+std::vector<ScriptPatch::Failure> ScriptPatch::Failures()
+{
+    std::lock_guard lock(g_failMutex);
+    return g_failures;
+}
+
+int ScriptPatch::FailedBlocks(bool builtinOnly)
+{
+    return builtinOnly ? g_threadBuiltinFailed : g_threadFailed;
+}
+
+void ScriptPatch::OnFileBuilt(const std::string& key, bool hadBuiltin, int failedHere, int builtinFailed)
+{
+    if (builtinFailed == 0 && hadBuiltin && LoadCleanId(key) != GameBuildId())
+        SaveCleanId(key, GameBuildId()); // встроенные патчи файла легли — запоминаем сборку игры
+    if (failedHere == 0)
+        return;
+
+    {
+        std::lock_guard lock(g_failMutex);
+        if (!g_notedKeys.insert(key).second)
+            return; // про этот файл уже сказано (кеш пересобирается)
+    }
+    if (builtinFailed > 0)
+    {
+        std::string saved = LoadCleanId(key);
+        if (saved.empty())
+            LOG_ERROR("[patch] %s: game build [%s]; no record of a build on which the built-in patches of this file matched",
+                      key.c_str(), GameBuildId().c_str());
+        else if (saved != GameBuildId())
+            LOG_ERROR("[patch] %s: the game was updated — built-in patches last matched on [%s], now it is [%s]; "
+                      "anchors in core/ScriptPatch.cpp (Builtin) must be rechecked", key.c_str(), saved.c_str(),
+                      GameBuildId().c_str());
+        else
+            LOG_ERROR("[patch] %s: game build is the same [%s] as when the built-in patches matched — "
+                      "another mod's patch probably changed the anchor", key.c_str(), saved.c_str());
+    }
+    else
+        LOG_ERROR("[patch] %s: %d block(s) above belong to mods (patches/ or content.lua)%s; check their anchors against "
+                  "the game's script on build [%s]", key.c_str(), failedHere,
+                  hadBuiltin ? ", the built-in patches of this file matched" : "", GameBuildId().c_str());
+}
+
+void ScriptPatch::PrintReport()
+{
+    std::vector<Failure> list = Failures();
+    std::string version;
+    {
+        std::lock_guard lock(g_failMutex);
+        version = g_gameVersion;
+    }
+    Console::Print("game build: %s%s%s", GameBuildId().c_str(), version.empty() ? "" : ", GetBuildVersion = ", version.c_str());
+    {
+        std::lock_guard lock(g_cleanMutex);
+        LoadClean();
+        for (const auto& [k, v] : g_clean)
+            Console::Print("built-in patches of %s last matched on: %s", k.c_str(), v.c_str());
+    }
+    if (list.empty())
+    {
+        Console::Print("patches: every block applied");
+        return;
+    }
+    Console::Print("patches: %zu block(s) did not apply", list.size());
+    for (const Failure& f : list)
+        Console::Print("  %s%s:%d @%s %s — %s%s%s", f.builtin ? "[built-in] " : f.generated ? "[content.lua] " : "", f.who.c_str(),
+                       f.line, f.cmd.c_str(), f.arg.c_str(), f.why.c_str(), f.effect.empty() ? "" : " => ",
+                       f.effect.c_str());
+}
+
 int ScriptPatch::Apply(std::string& text, const std::string& patchText, const std::string& who)
 {
     std::vector<std::string> lines = SplitLines(text);
     std::vector<Block> blocks = ParseBlocks(SplitLines(ToGameEncoding(patchText)));
     int applied = 0;
+    const bool generated = patchText.find("generated from content.lua") != std::string::npos;
 
     for (const Block& b : blocks)
     {
         auto fail = [&](const char* why) {
             // Ошибка, а не предупреждение: не легший блок — это мод (или нация из content.lua), который
             // тихо работает не так, обычно после обновления игры, когда строка-якорь поменялась.
-            LOG_ERROR("[patch] %s:%d: @%s %s — %s, block skipped (game updated? the mod needs fixing)", who.c_str(),
-                      b.line, b.cmd.c_str(), b.arg.c_str(), why);
+            Failure f;
+            f.who = who;
+            f.line = b.line;
+            f.cmd = b.cmd;
+            f.arg = b.cmd == "find" && !b.body.empty() ? "'" + Shorten(b.body[0], 70) + "'" : b.arg;
+            f.why = why;
+            f.builtin = who.rfind("modloader/", 0) == 0;
+            f.generated = generated;
+            if (f.builtin)
+                f.effect = BuiltinEffect(who.substr(10));
+            ++g_threadFailed;
+            g_threadBuiltinFailed += f.builtin ? 1 : 0;
+            if (f.builtin)
+                LOG_ERROR("[patch] BUILT-IN patch did not apply: %s:%d @%s %s — %s. %s. The game was probably updated; "
+                          "the anchor in core/ScriptPatch.cpp needs fixing", who.c_str(), b.line, b.cmd.c_str(), f.arg.c_str(),
+                          why, f.effect.c_str());
+            else
+                LOG_ERROR("[patch] %s:%d @%s %s — %s, block skipped%s", who.c_str(), b.line, b.cmd.c_str(), f.arg.c_str(), why,
+                          generated ? " (generated from this mod's content.lua: the game script no longer has the text it expects)"
+                                    : " (game updated? the mod's patch needs fixing)");
+            std::lock_guard lock(g_failMutex);
+            if (g_failKeys.insert(f.who + "|" + std::to_string(f.line) + "|" + f.cmd + "|" + f.arg).second)
+                g_failures.push_back(std::move(f));
         };
 
         if (b.cmd == "append")
@@ -270,9 +477,13 @@ std::string ScriptPatch::Builtin(const std::string& key)
                "DScriptSetgDbgString0('ML:unit.order|'+IntToStr(goHnd)+'|'+IntToStr(itype)+'|'+IntToStr(itrghnd)+'|'+"
                "FloatToStr(ix)+'|'+FloatToStr(iy)); if (DScriptGetgDbgString0='ML:block') then begin Result := nil; exit; end;\r\n";
     // unit.damage: весь урон — ближний бой, выстрелы, картечь, взрывы, по площади — идёт через _misc_DoDamage.
+    // Строка та же ('ML:' — вычёркивается из контрольной суммы лобби), но после неё стоит проверка отмены, как у
+    // unit.order: страж (событие unit.damage.guard, подписчики только по просьбе мода) может ответить ML:block, и функция
+    // выходит до применения урона. Процедура без результата, поэтому exit без значения. В игре НЕ проверено.
     if (key == "data\\scripts\\lib\\miscext2.script")
         return "@begin _misc_DoDamage\r\n"
-               "DScriptSetgDbgString0('ML:unit.damage|'+IntToStr(goHnd)+'|'+IntToStr(trgHnd)+'|'+IntToStr(indamage));\r\n";
+               "DScriptSetgDbgString0('ML:unit.damage|'+IntToStr(goHnd)+'|'+IntToStr(trgHnd)+'|'+IntToStr(indamage)); "
+               "if (DScriptGetgDbgString0='ML:block') then exit;\r\n";
     // savedata: строковая глобальная переменная для данных модов — движок сам пишет её в сейв и читает
     // при загрузке (список serialized в dmscript.source).
     if (key == "data\\scripts\\dmscript.global")

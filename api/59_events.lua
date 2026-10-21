@@ -45,6 +45,10 @@ EVENT_CATALOG = {
   -- ─── Бой и приказы ────────────────────────────────────────────────────────
   ["unit.damage"] = { args = { "attacker", "target", "damage" },
                       about = "нанесён урон; attacker/target — хендлы, damage — число" },
+  -- Страж урона: спрашивается ДО удара и до unit.damage (отменённый удар обычные подписчики не видят). Подписчиков нет,
+  -- пока мод не попросит — иначе ни одного лишнего вызова на удар. Решение обязано быть одинаковым на всех машинах (shared).
+  ["unit.damage.guard"] = { args = { "attacker", "target", "damage" }, block = true,
+                            about = "ПЕРЕД применением урона; true (именно boolean) отменяет удар" },
   -- type приходит СТРОКОЙ: move, attackobj, gainres, produce, patrol, attackpoint,
   -- continueattackpoint, performupgrade, fishing, creategates, buildwallcontinue,
   -- buildwall, gotomine, gototransport, leavetransport, leavebuilding, build,
@@ -79,7 +83,7 @@ table.sort(EVENT_NAMES)
 -- (или nil, если сказать нечего). Подсказок две, и вторая важнее первой:
 --
 --   опечатка        "unit.spwan"  -> did you mean 'unit.spawn'?
---   не то слово     "unit.dies"   -> 'unit.' has: damage, death, destroy, order, spawn
+--   не то слово     "unit.dies"   -> 'unit.' has: damage, damage.guard, death, destroy, order, spawn
 --
 -- Второй случай одной только близостью написания не ловится: "dies" и "death"
 -- отличаются на четыре буквы — столько же, сколько "dies" и "order", то есть по

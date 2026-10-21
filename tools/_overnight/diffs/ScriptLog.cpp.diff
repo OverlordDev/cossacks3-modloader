@@ -1,0 +1,21 @@
+--- step1/mods/ScriptLog.cpp	2026-10-08 21:29:03.516262200 +0300
++++ "../../Modloader For Cossacks 3/mods/ScriptLog.cpp"	2026-10-08 21:31:04.180616000 +0300
+@@ -3,6 +3,7 @@
+ #include "../core/Console.h"
+ #include "../core/GameApi.h"
+ #include "../core/Hooks.h"
++#include "../core/ScriptRunner.h"
+ #include "../core/Text.h"
+ 
+ #include <mutex>
+@@ -88,6 +89,10 @@
+                               ? "\x1b[36m[script]\x1b[0m" : "\x1b[35m[engine]\x1b[0m";
+         bool isError = (level == Level::Err || level == Level::Error);
+ 
++        // Во время Call/исполнения копим сообщения об ошибках для отчёта; при поиске строки с ошибкой — глотаем.
++        if (ScriptRunner::OnEngineMessage(msg, isError))
++            return;
++
+         if (isError)
+         {
+             // Штатное сообщение, которое движок шлёт в канал ошибок: печатаем как

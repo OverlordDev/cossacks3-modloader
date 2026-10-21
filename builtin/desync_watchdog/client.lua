@@ -78,6 +78,11 @@ local function snapshot(detailPlayer)
             end
         end
     end
+    -- Дипломатия (api/87_diplomacy.lua) — общее состояние: расхождение отношений тоже рассинхрон.
+    if type(diplomacy) == "table" and type(diplomacy.fingerprint) == "function" then
+        local okD, fp = pcall(diplomacy.fingerprint)
+        if okD and math.type(fp) == "integer" then c["diplomacy"] = fp end
+    end
     return c, detail
 end
 

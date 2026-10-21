@@ -57,6 +57,8 @@ namespace
             "SetLightPattern", "SetLightPatternByIndex", "GetLightPatternsCount", "GetLightPatternID",
             "SetBlendToLightPattern", "GetBlendToLightPattern",
             "SetBlendToLightPatternInterval", "GetBlendToLightPatternInterval",
+            // цветовая таблица окружения (data/env/colors/colors.lib, statictables): цвет солнца, ambient, туман
+            "SetCurrentColorTableIndex", "GetCurrentColorTableIndex",
             // тени
             "SetShadowEnabled", "GetShadowEnabled", "SetShadowMapSize", "GetShadowMapSize",
             "SetShadowMapScaleHeight", "GetShadowMapScaleHeight", "SetShadowMapAddHeight", "GetShadowMapAddHeight",
@@ -274,6 +276,203 @@ defgroup("fog", {
     depth   = { get = "GetCameraDynFogDepth",     set = "SetCameraDynFogDepth" },
 })
 
+-- Цвет солнца и тумана: поля текущей цветовой таблицы (gfx.env, см. gfx.light{ table = N }).
+-- Цвета — {r, g, b} или {r, g, b, a}, 0..255. В игре не проверено, что именно меняется на экране.
+--   gfx.sun{ diffuse = {255, 120, 60}, ambient = {90, 60, 50} }
+--   gfx.fogColor{ 120, 140, 170 }
+local ENV_SUN = { ambient = "LSAmbient", diffuse = "LSDiffuse", specular = "LSSpecular" }
+gfx.sun = setmetatable({}, { __call = function(_, t)
+    if t == nil then
+        local out = {}
+        for key, field in pairs(ENV_SUN) do out[key] = gfx.env.get(field) end
+        return out
+    end
+    for key, value in pairs(t) do
+        local field = ENV_SUN[key] or error("gfx.sun: unknown option '" .. tostring(key) .. "'", 2)
+        gfx.env.set(field, value)
+    end
+end })
+function gfx.fogColor(color)
+    if color == nil then return gfx.env.get("Fog") end
+    gfx.env.set("Fog", color)
+end
+
+-- Самодельные точечные источники света (core/Lights.*): игра знает один свет, остальные дорисовываем
+-- поверх кадра по буферу глубины. Тени от них пока нет. В игре не проверено.
+--   local id = gfx.lights.add{ x = 100, y = 6, z = 80, radius = 45, intensity = 1.5, color = {255, 190, 110} }
+--   gfx.lights.set(id, { intensity = 0.8 })      gfx.lights.remove(id)      gfx.lights.clear()
+--   gfx.lights.here{ radius = 50 }               -- в точке, куда смотрит камера (y — на 8 выше)
+-- Координаты мира: y — вверх (те же, что у GetGameObjectPosition...). Не больше 16 источников.
+function gfx.lights.here(opts)
+    opts = opts or {}
+    local cx, cy, cz = gfx.viewCenter() -- середина экрана; GetCameraTargetPosition в части режимов камеры уезжает далеко
+    if not cx then
+        local target = gfx.camera.view().target
+        cx, cy, cz = target.x, target.y, target.z
+    end
+    opts.x = opts.x or cx
+    opts.z = opts.z or cz
+    opts.y = opts.y or (cy + (opts.height or 8))
+    return gfx.lights.add(opts)
+end
+
+-- Свет на ближайшем к середине экрана объекте: едет вместе с ним, пока объект жив.
+--   gfx.lights.onNearest{ radius = 30, color = {255, 190, 110}, dy = 3 }      -- id или nil (рядом никого)
+-- radius поиска — opts.search (по умолчанию 40).
+function gfx.lights.onNearest(opts)
+    opts = opts or {}
+    local cx, _, cz = gfx.viewCenter()
+    if not cx then return nil end
+    local handle = gfx.lights.nearest(cx, cz, opts.search or 40)
+    if not handle then return nil end
+    opts.follow = handle
+    opts.dy = opts.dy or 3
+    return gfx.lights.add(opts)
+end
+
+-- Кольца дальностей юнита на земле — из характеристик типа (units.stats; нужна сторона server/shared). Какие числа игра
+-- считает дальностью атаки и в каких единицах, в игре не проверено: на каждом кольце подпись с исходным числом,
+-- сверьте его с тем, что видите. Радиусы weapon[i].radiusmax, searchradius, minattackradius, explradius рисуются как есть;
+-- vision — только если указан opts.vision = множитель к числу (единицы зрения неизвестны).
+--   gfx.gizmo.ranges()                    -- у выделенных игроком
+--   gfx.gizmo.ranges(handle, { ttl = 60 })
+--   gfx.gizmo.ranges({ h1, h2 }, { vision = 0.01 })
+-- Возврат: сколько колец нарисовано. Кольца живут opts.ttl секунд (30), gfx.gizmo.clear() убирает все.
+local RANGE_COLORS = {
+    attack = { 1.0, 0.3, 0.25, 0.9 }, minattack = { 1.0, 0.6, 0.2, 0.9 }, search = { 1.0, 0.9, 0.3, 0.9 },
+    explosion = { 1.0, 0.4, 0.8, 0.9 }, vision = { 0.4, 0.8, 1.0, 0.9 },
+}
+function gfx.gizmo.ranges(target, opts)
+    opts = opts or {}
+    local list
+    if target == nil then list = units.selected()
+    elseif type(target) == "table" then list = target
+    else list = { target } end
+    local ttl = opts.ttl or 30
+    local made = 0
+    local function ring(x, y, z, kind, value, label)
+        value = tonumber(value)
+        if not value or value <= 0 then return end
+        gfx.gizmo.circle{ at = { x, y + 0.15, z }, radius = value, color = RANGE_COLORS[kind], ttl = ttl,
+                          label = label }
+        made = made + 1
+    end
+    for _, h in ipairs(list) do
+        local x, y, z = gfx.objectPosition(h)
+        local st = x and units.stats(h)
+        if st then
+            for _, pair in ipairs(st.base or {}) do
+                local name, value = pair[1], pair[2]
+                local slot = name:match("^weapon%[(%d+)%]%.radiusmax$")
+                if slot then ring(x, y, z, "attack", value, ("attack %s: %s"):format(slot, tostring(value)))
+                elseif name == "minattackradius" then ring(x, y, z, "minattack", value, "min attack: " .. tostring(value))
+                elseif name == "searchradius" then ring(x, y, z, "search", value, "search: " .. tostring(value))
+                elseif name == "explradius" then ring(x, y, z, "explosion", value, "explosion: " .. tostring(value)) end
+            end
+            if opts.vision then
+                for _, pair in ipairs(st.prop or {}) do
+                    if pair[1] == "vision" then
+                        ring(x, y, z, "vision", (tonumber(pair[2]) or 0) * opts.vision, "vision: " .. tostring(pair[2]))
+                    end
+                end
+            end
+        end
+    end
+    return made
+end
+
+-- Ночь: тёмная цветовая таблица окружения (солнце → лунный свет, чёрное небо, густой туман) и чуть
+-- другая пост-обработка. Всё меняется в выбранной цветовой таблице памяти игры, поэтому до выключения
+-- ночи запоминаем исходные значения и возвращаем их (gfx.night(false)). В игре не проверено.
+--   gfx.night{}                                  -- полная ночь, лунный свет по умолчанию
+--   gfx.night{ level = 0.6 }                     -- вечер: 0 — день, 1 — полная ночь
+--   gfx.night{ moon = {90, 110, 180}, fog = false, post = false }
+--   gfx.night(false)                             -- вернуть как было
+--   gfx.night()                                  -- включена ли и с каким level
+local NIGHT_FIELDS = {
+    "LSAmbient", "LSDiffuse", "LSSpecular", "Ambient", "Fog", "FogBack",
+    "SkyDomeTop", "SkyDomeHorizon", "CloudColor", "CloudFogColor", "CloudFogBackColor",
+    "FogStart", "FogEnd",
+}
+local night = { on = false, level = 0 }
+
+local function lerpNum(a, b, t) return a + (b - a) * t end
+local function lerpColor(a, b, t)
+    return { lerpNum(a[1], b[1], t), lerpNum(a[2], b[2], t), lerpNum(a[3], b[3], t) }
+end
+local function scaled(c, k) return { c[1] * k, c[2] * k, c[3] * k } end
+
+function gfx.night(opts)
+    if opts == nil then return night.on and night.level or false end
+    if opts == false or opts.on == false then
+        local saved = night.saved
+        if saved then
+            for _, field in ipairs(NIGHT_FIELDS) do gfx.env.set(field, saved.values[field], saved.table) end
+            if saved.post then gfx.preset(saved.post) end
+            gfx.SetCurrentColorTableIndex(saved.previous)
+        end
+        night.saved, night.on, night.level = nil, false, 0
+        return false
+    end
+
+    local level = math.max(0, math.min(1, opts.level or 1))
+    if not night.saved then
+        -- Берём текущую статическую таблицу; если игра идёт по палитре времени суток (-1), берём default.
+        local previous = gfx.GetCurrentColorTableIndex()
+        local table = previous >= 0 and previous or 0
+        gfx.SetCurrentColorTableIndex(table)
+        local values = {}
+        for _, field in ipairs(NIGHT_FIELDS) do values[field] = gfx.env.get(field, table) end
+        local post
+        if opts.post ~= false then
+            post = {}
+            for _, key in ipairs({ "TMBlurOpacity", "ContrastSaturate", "ContrastBright", "TMHDRIntencity",
+                                   "ContrastVignetteInner", "ContrastVignetteOuter" }) do
+                post[key] = gfx.fx.get(key)
+            end
+        end
+        night.saved = { table = table, previous = previous, values = values, post = post }
+    end
+    local saved = night.saved
+    local was = saved.values
+
+    local moon = opts.moon or { 60, 80, 140 }
+    local target = {
+        LSDiffuse  = scaled(moon, 0.55),
+        LSAmbient  = scaled(moon, 0.30),
+        LSSpecular = scaled(moon, 0.25),
+        Ambient    = scaled(moon, 0.55),
+        Fog        = { 4, 7, 16 },
+        FogBack    = { 4, 7, 16 },
+        SkyDomeTop     = { 1, 3, 10 },
+        SkyDomeHorizon = { 8, 12, 30 },
+        CloudColor     = { 10, 12, 24 },
+        CloudFogColor  = { 6, 8, 18 },
+        CloudFogBackColor = { 6, 8, 18 },
+    }
+    for field, color in pairs(target) do
+        local base = was[field]
+        local mixed = lerpColor(base, color, level)
+        mixed[4] = base[4] -- альфу не трогаем
+        gfx.env.set(field, mixed, saved.table)
+    end
+    if opts.fog ~= false then
+        -- Ночью видно недалеко: туман подступает ближе (расстояния в тех же единицах, что в colors.lib).
+        gfx.env.set("FogStart", lerpNum(was.FogStart, opts.fogStart or 40, level), saved.table)
+        gfx.env.set("FogEnd", lerpNum(was.FogEnd, opts.fogEnd or 320, level), saved.table)
+    end
+    if saved.post then
+        local p = saved.post
+        gfx.preset({
+            TMBlurOpacity    = lerpNum(p.TMBlurOpacity, p.TMBlurOpacity + 0.10, level), -- ярче ореолы
+            ContrastSaturate = lerpNum(p.ContrastSaturate, p.ContrastSaturate * 0.7, level),
+            ContrastVignetteInner = lerpNum(p.ContrastVignetteInner, p.ContrastVignetteInner - 0.25, level),
+        })
+    end
+    night.on, night.level = true, level
+    return level
+end
+
 defgroup("clouds", {
     visible = { get = "GetCloudsVisible",     set = "SetCloudsVisible" },
     active  = { get = "GetCloudsActive",      set = "SetCloudsActive" },
@@ -306,6 +505,9 @@ defgroup("light", {
     index     = {                                    set = "SetLightPatternByIndex" },
     blendTo   = { get = "GetBlendToLightPattern",    set = "SetBlendToLightPattern" },
     blendTime = { get = "GetBlendToLightPatternInterval", set = "SetBlendToLightPatternInterval" },
+    -- таблица цветов окружения: 0 default, 1 yellow, 2 red, 3 blue, 4 gray, 5 dark, 6 winter, 7 desert
+    -- (data/env/colors/colors.lib). Поля самой таблицы (солнце, туман) — gfx.env.set.
+    table     = { get = "GetCurrentColorTableIndex", set = "SetCurrentColorTableIndex" },
 }, {
     list = function()
         local out = {}
@@ -407,6 +609,9 @@ local alias = {
 local function fxName(key)
     return alias[key] or key
 end
+
+-- gfx.fxName("saturation") -> "ContrastSaturate": имя поля по псевдониму (чтобы читать gfx.fx.get по тем же ключам).
+function gfx.fxName(key) return fxName(key) end
 
 -- gfx.preset{ saturation = 1.3, bloom = 0.1 }   — изменить текущий пресет и показать сразу
 -- gfx.preset()                                  — прочитать все поля текущего

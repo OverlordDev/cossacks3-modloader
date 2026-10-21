@@ -78,7 +78,7 @@
       <PreprocessorDefinitions>WIN32;_DEBUG;MODLOADERFORCOSSACKS3_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(SolutionDir)external/cef;$(SolutionDir)external/minhook/include;$(SolutionDir)external/lua;$(SolutionDir)external/imgui;$(SolutionDir)external/imgui/backends;$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SolutionDir)external;$(SolutionDir)external/cef;$(SolutionDir)external/minhook/include;$(SolutionDir)external/lua;$(SolutionDir)external/imgui;$(SolutionDir)external/imgui/backends;$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -104,7 +104,7 @@
       <PreprocessorDefinitions>WIN32;NDEBUG;MODLOADERFORCOSSACKS3_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(SolutionDir)external/cef;$(SolutionDir)external/minhook/include;$(SolutionDir)external/lua;$(SolutionDir)external/imgui;$(SolutionDir)external/imgui/backends;$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SolutionDir)external;$(SolutionDir)external/cef;$(SolutionDir)external/minhook/include;$(SolutionDir)external/lua;$(SolutionDir)external/imgui;$(SolutionDir)external/imgui/backends;$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -128,7 +128,7 @@
       <PreprocessorDefinitions>_DEBUG;MODLOADERFORCOSSACKS3_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(SolutionDir)external/cef;$(SolutionDir)external/minhook/include;$(SolutionDir)external/lua;$(SolutionDir)external/imgui;$(SolutionDir)external/imgui/backends;$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SolutionDir)external;$(SolutionDir)external/cef;$(SolutionDir)external/minhook/include;$(SolutionDir)external/lua;$(SolutionDir)external/imgui;$(SolutionDir)external/imgui/backends;$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -154,7 +154,7 @@
       <PreprocessorDefinitions>NDEBUG;MODLOADERFORCOSSACKS3_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(SolutionDir)external/cef;$(SolutionDir)external/minhook/include;$(SolutionDir)external/lua;$(SolutionDir)external/imgui;$(SolutionDir)external/imgui/backends;$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SolutionDir)external;$(SolutionDir)external/cef;$(SolutionDir)external/minhook/include;$(SolutionDir)external/lua;$(SolutionDir)external/imgui;$(SolutionDir)external/imgui/backends;$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -175,6 +175,8 @@
     <ClInclude Include="pch.h" />
     <ClInclude Include="core/Console.h" />
     <ClInclude Include="core/ModCheck.h" />
+    <ClInclude Include="core/ModFile.h" />
+    <ClInclude Include="core/SafeRun.h" />
     <ClInclude Include="core/CrashHandler.h" />
     <ClInclude Include="core/Hooks.h" />
     <ClInclude Include="core/Loader.h" />
@@ -211,7 +213,29 @@
 
     <ClInclude Include="core/Game.h" />
     <ClInclude Include="core/GfxApi.h" />
+    <ClInclude Include="core/AudioApi.h" />
+    <ClInclude Include="core/JsonLua.h" />
+    <ClInclude Include="core/StoreApi.h" />
+    <ClInclude Include="core/Http.h" />
+    <ClInclude Include="core/Zip.h" />
+    <ClInclude Include="core/Hub.h" />
+    <ClInclude Include="core/HubApi.h" />
+    <ClInclude Include="core/LobbyServer.h" />
+    <ClInclude Include="core/LobbyApi.h" />
+    <ClInclude Include="core/WndChain.h" />
+    <ClInclude Include="core/MultiInstance.h" />
+    <ClInclude Include="core/DetachingThread.h" />
+    <ClInclude Include="core/AudioSynth.h" />
+    <ClInclude Include="core/AudioTab.h" />
+    <ClInclude Include="core/AudioDecode.h" />
+    <ClInclude Include="core/AudioEngine.h" />
+    <ClInclude Include="core/AudioMath.h" />
     <ClInclude Include="core/GraphicsTab.h" />
+    <ClInclude Include="core/EnvColors.h" />
+    <ClInclude Include="core/LightProbe.h" />
+    <ClInclude Include="core/Lights.h" />
+    <ClInclude Include="core/Gizmo.h" />
+    <ClInclude Include="core/GizmoTab.h" />
     <ClInclude Include="core/PostFx.h" />
     <ClInclude Include="core/Ui.h" />
     <ClInclude Include="core/WebUi.h" />
@@ -235,6 +259,7 @@
     <ClCompile Include="dllmain.cpp" />
     <ClCompile Include="core/Console.cpp" />
     <ClCompile Include="core/ModCheck.cpp" />
+    <ClCompile Include="core/ModFile.cpp" />
     <ClCompile Include="core/CrashHandler.cpp" />
     <ClCompile Include="core/Hooks.cpp" />
     <ClCompile Include="core/Loader.cpp" />
@@ -267,7 +292,28 @@
 
     <ClCompile Include="core/Game.cpp" />
     <ClCompile Include="core/GfxApi.cpp" />
+    <ClCompile Include="core/AudioApi.cpp" />
+    <ClCompile Include="core/JsonLua.cpp" />
+    <ClCompile Include="core/StoreApi.cpp" />
+    <ClCompile Include="core/Http.cpp" />
+    <ClCompile Include="core/Zip.cpp" />
+    <ClCompile Include="core/Hub.cpp" />
+    <ClCompile Include="core/HubApi.cpp" />
+    <ClCompile Include="core/LobbyServer.cpp" />
+    <ClCompile Include="core/LobbyApi.cpp" />
+    <ClCompile Include="core/WndChain.cpp" />
+    <ClCompile Include="core/MultiInstance.cpp" />
+    <ClCompile Include="$(SolutionDir)external/miniz/miniz.c"><PrecompiledHeader>NotUsing</PrecompiledHeader><CompileAs>CompileAsC</CompileAs><SDLCheck>false</SDLCheck><WarningLevel>TurnOffAllWarnings</WarningLevel><PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <ClCompile Include="core/AudioTab.cpp" />
+    <ClCompile Include="core/AudioDecode.cpp" />
+    <ClCompile Include="core/AudioEngine.cpp" />
+    <ClCompile Include="$(SolutionDir)external/audio/stb_vorbis.c"><PrecompiledHeader>NotUsing</PrecompiledHeader><CompileAs>CompileAsC</CompileAs><SDLCheck>false</SDLCheck><WarningLevel>TurnOffAllWarnings</WarningLevel><PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
     <ClCompile Include="core/GraphicsTab.cpp" />
+    <ClCompile Include="core/EnvColors.cpp" />
+    <ClCompile Include="core/LightProbe.cpp" />
+    <ClCompile Include="core/Lights.cpp" />
+    <ClCompile Include="core/Gizmo.cpp" />
+    <ClCompile Include="core/GizmoTab.cpp" />
     <ClCompile Include="core/PostFx.cpp" />
     <ClCompile Include="core/Ui.cpp" />
     <ClCompile Include="core/WebUi.cpp" />

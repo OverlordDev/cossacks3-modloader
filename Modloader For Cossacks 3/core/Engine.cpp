@@ -58,10 +58,62 @@ bool Engine::Ready()
     return engine && *reinterpret_cast<uint8_t**>(engine + GameApi::Off::ScriptProject);
 }
 
+uint8_t* Engine::RenderTree()
+{
+    uint8_t* engine = ScriptEngineIfCreated();
+    if (!engine)
+        return nullptr;
+    uint8_t* project = *reinterpret_cast<uint8_t**>(engine + GameApi::Off::ScriptProject);
+    if (!project)
+        return nullptr;
+    void* fn = GameApi::Addr(0x7101F0); // TXProject.GetRenderTree (eax = проект)
+    uint8_t* tree;
+    __asm
+    {
+        mov eax, project
+        call fn
+        mov tree, eax
+    }
+    return tree;
+}
+
 uint8_t* Engine::GuiStateMachine()
 {
     auto getGuiSm = reinterpret_cast<GameApi::GetIntFn>(GameApi::Addr(GameApi::Va::StateMachineGetGUISMHandle));
     return reinterpret_cast<uint8_t*>(getGuiSm());
+}
+
+uint8_t* Engine::MapStateMachine()
+{
+    if (!Ready())
+        return nullptr;
+    auto getMapSm = reinterpret_cast<GameApi::GetIntFn>(GameApi::Addr(GameApi::Va::StateMachineGetMapSMHandle));
+    uint8_t* sm = nullptr;
+    __try
+    {
+        sm = reinterpret_cast<uint8_t*>(getMapSm());
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        sm = nullptr;
+    }
+    return sm;
+}
+
+bool Engine::StateMachineAlive(uint8_t* sm)
+{
+    if (!sm)
+        return false;
+    bool alive = false;
+    __try
+    {
+        alive = StateCount(sm) >= 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        alive = false;
+    }
+    return alive;
 }
 
 int Engine::StateIndex(uint8_t* sm, const char* delphiName)

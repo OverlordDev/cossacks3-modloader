@@ -1,0 +1,108 @@
+--- tools/_overnight/step6/core/WebUi.cpp	2026-10-08 22:11:33.896407000 +0300
++++ "Modloader For Cossacks 3/core/WebUi.cpp"	2026-10-08 22:15:49.447513200 +0300
+@@ -141,7 +141,7 @@
+   exec(state) { return this.send('exec ' + state); },
+   // Произвольный Lua: game.lua('print(gfx.presets())'). РАЗРЕШЁН ТОЛЬКО встроенным страницам модлоадера
+   // (modloader/builtin) в режиме разработчика (dev.txt) — это консоль инспектора. Остальным модлоадер
+-  // отвечает отказом. Мод, которому нужна логика в Lua, регистрирует метод через ui.rpc (api/79_uirpc.lua).
++  // отвечает отказом. Мод, которому нужна логика в Lua, регистрирует метод через ui.rpc (api/83_uirpc.lua).
+   lua(code) { return this.send('lua ' + code); },
+   // Литерал Lua из значения JS — помощник для game.lua в режиме разработчика.
+   toLua,
+@@ -213,10 +213,13 @@
+     // диска могла отправить команду "lua <код>" и исполнить произвольный Lua с полными правами консоли
+     // (game.exec, native.*, mem.*, os...). Теперь у страницы есть только то, что ей явно выдано:
+     //
+-    //   Remote  — не file://: ничего, кроме log/close/keyboard;
+-    //   Mod     — страница мода с диска: tag/exec/files, rpc (api/79_uirpc.lua) и api-функции из kPageApi;
+-    //   Builtin — страница из modloader/builtin или modloader/web: то же + hub.*; а в режиме разработчика
+-    //             (dev.txt) ещё и любые api-функции и произвольный Lua (консоль инспектора).
++    //   Remote  — всё, что не лежит в modloader/builtin, modloader/web или modloader/mods (сеть, чужие папки диска,
++    //             about:blank): ничего, кроме log/close/keyboard. Раньше доверялся любой file:// — страница из
++    //             Загрузок или с рабочего стола получала те же права, что установленный мод;
++    //   Mod     — страница установленного мода (modloader/mods): tag/exec/files, rpc (api/83_uirpc.lua) и
++    //             api-функции из kPageApi;
++    //   Builtin — страница из modloader/builtin или modloader/web: то же + kBuiltinApi и hub.*; а в режиме
++    //             разработчика (dev.txt) ещё и любые api-функции и произвольный Lua (консоль инспектора).
+     //
+     // Доверие считается по адресу КАДРА, приславшего запрос, а не по главной странице: iframe с чужого
+     // адреса внутри локальной страницы получает Remote.
+@@ -273,7 +276,9 @@
+             return Trust::Remote;
+         if (UnderDir(low, ModloaderDir() / L"builtin") || UnderDir(low, ModloaderDir() / L"web"))
+             return Trust::Builtin;
+-        return Trust::Mod;
++        if (UnderDir(low, ModloaderDir() / L"mods"))
++            return Trust::Mod;
++        return Trust::Remote; // файл на диске вне папок модлоадера — такой же чужой код, как сайт
+     }
+ 
+     // api-функции, которые может звать любая локальная страница: чтение состояния, камера, сохранения,
+@@ -281,7 +286,7 @@
+     // orders.*, buildings.produce...) — такое мод делает в своём Lua, а странице отдаёт через ui.rpc.
+     const char* const kPageApi[] = {
+         "profile.get", "profile.all", "profile.set", "profile.save", "options.get", "options.set",
+-        "saves.list", "saves.load", "saves.delete", "saves.replays.list", "saves.replays.load",
++        "saves.list", "saves.load", "saves.replays.list", "saves.replays.load",
+         "players.list", "players.me", "players.resources", "map.info", "map.settings",
+         "state.get", "state.read", "state.list", "state.type", // только чтение; state.set со страницы нельзя
+         "buildings.list", "buildings.selected", "buildings.info", "buildings.canPlace",
+@@ -293,6 +298,10 @@
+         "bridge.post", // канал страница -> client.lua мода (bridge.poll на стороне Lua)
+     };
+ 
++    // Необратимое для игрока (стирает его файлы) — только встроенным страницам, где такую кнопку делает сам модлоадер.
++    // Страница мода получает удаление сохранений через ui.rpc: мод сам решает, что и после какого подтверждения удалять.
++    const char* const kBuiltinApi[] = { "saves.delete" };
++
+     // Имя api-функции: идентификаторы через точку. Всё остальное (пробелы, скобки, "..", "[") — отказ.
+     bool IsApiName(const std::string& name)
+     {
+@@ -336,6 +345,9 @@
+                 return true;
+         if (trust == Trust::Builtin)
+         {
++            for (const char* allowed : kBuiltinApi)
++                if (name == allowed)
++                    return true;
+             if (name.rfind("hub.", 0) == 0) // ModHub
+                 return true;
+             if (Console::Dev()) // инспектор: «модуль.функция» любого модуля api
+@@ -431,7 +443,7 @@
+             else if (cmd == "api")
+             {
+                 // game.api(name, ...args): имя из белого списка, аргументы — JSON, а не код.
+-                JsonLua::Json req = JsonLua::Json::parse(arg, nullptr, false);
++                JsonLua::Json req = JsonLua::ParseSafe(arg, 256 * 1024);
+                 if (!req.is_object() || !req.contains("n") || !req["n"].is_string() || !req.contains("a"))
+                     return callback->Failure(1, "expected: api {\"n\": name, \"a\": [args]}"), true;
+                 std::string name = req["n"].get<std::string>();
+@@ -456,9 +468,9 @@
+                 constexpr size_t kMaxRpc = 256 * 1024;
+                 if (arg.size() > kMaxRpc)
+                     return callback->Failure(4, "rpc message is too large (max 256 KB)"), true;
+-                JsonLua::Json req = JsonLua::Json::parse(arg, nullptr, false);
++                JsonLua::Json req = JsonLua::ParseSafe(arg, 256 * 1024);
+                 if (!req.is_object())
+-                    return callback->Failure(1, "expected a JSON object"), true;
++                    return callback->Failure(1, "expected a JSON object (valid, at most 32 levels deep)"), true;
+                 std::string kind, name, payload;
+                 if (cmd == "rpcreply")
+                 {
+@@ -1091,7 +1103,15 @@
+ {
+     if (!IsOpen())
+         return false;
+-    RequestEval("window.game&&window.game._rpc&&window.game._rpc(" + json + ");");
++    // Данные Lua получает только доверенная страница. Отправка встаёт в очередь и выполняется позже, а за это время
++    // страница может смениться (навигация на чужой адрес), поэтому условие едет в самом скрипте: он сверяет адрес
++    // страницы (без ?query и #hash) с тем, для которого сообщение предназначалось.
++    const std::string url = CurrentUrl();
++    if (url.empty() || TrustOf(url) == Trust::Remote)
++        return false;
++    JsonLua::Json expected = url.substr(0, url.find_first_of("?#"));
++    RequestEval("if(location.href.split(/[?#]/)[0]===" + expected.dump(-1, ' ', true) +
++                "&&window.game&&window.game._rpc)window.game._rpc(" + json + ");");
+     return true;
+ }
+ 

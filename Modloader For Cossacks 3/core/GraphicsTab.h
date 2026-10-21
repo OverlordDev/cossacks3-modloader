@@ -7,6 +7,9 @@ namespace GraphicsTab
 {
     void Draw();
 
+    // Вкладка Light: ночь и самодельные точечные источники света (core/Lights.*).
+    void DrawLights();
+
     // Каждый кадр (из Overlay): удерживает настройки камеры, которые игра сбрасывает сама.
     void Tick();
 }

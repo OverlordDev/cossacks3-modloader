@@ -38,6 +38,22 @@ namespace
     thread_local int t_guard = 0;
     thread_local bool t_inHandler = false;
 
+    // Отчёт о сбое иногда строится из ДРУГОГО потока: при переполнении стека на упавшем потоке не остаётся места
+    // даже для SymInitialize (так и пропал отчёт о бесконечной рекурсии оконных процедур). Эти значения подменяют
+    // «текущий поток» в отчёте; в обычном случае пусты, и берётся текущий.
+    struct Subject
+    {
+        DWORD tid = 0;
+        HANDLE thread = nullptr;
+        uintptr_t stackBase = 0, stackLimit = 0;
+        const std::vector<std::string>* scopes = nullptr;
+    };
+    thread_local Subject t_subject;
+
+    DWORD SubjectTid() { return t_subject.tid ? t_subject.tid : GetCurrentThreadId(); }
+    HANDLE SubjectThread() { return t_subject.thread ? t_subject.thread : GetCurrentThread(); }
+    const std::vector<std::string>& Scopes() { return t_subject.scopes ? *t_subject.scopes : t_scopes; }
+
     // ---------- что за исключение ----------
 
     struct Known
@@ -197,7 +213,7 @@ namespace
         frame.AddrFrame.Mode = AddrModeFlat;
         frame.AddrStack.Offset = ctx.Esp;
         frame.AddrStack.Mode = AddrModeFlat;
-        HANDLE process = GetCurrentProcess(), thread = GetCurrentThread();
+        HANDLE process = GetCurrentProcess(), thread = SubjectThread();
         for (int i = 0; i < 64; ++i)
         {
             if (!StackWalk64(IMAGE_FILE_MACHINE_I386, process, thread, &frame, &copy, nullptr,
@@ -216,8 +232,10 @@ namespace
     {
         std::vector<uintptr_t> found;
         NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
-        uintptr_t lo = ctx.Esp, hi = reinterpret_cast<uintptr_t>(tib->StackBase);
-        if (lo < reinterpret_cast<uintptr_t>(tib->StackLimit) || lo >= hi)
+        uintptr_t lo = ctx.Esp;
+        uintptr_t hi = t_subject.stackBase ? t_subject.stackBase : reinterpret_cast<uintptr_t>(tib->StackBase);
+        uintptr_t limit = t_subject.stackBase ? t_subject.stackLimit : reinterpret_cast<uintptr_t>(tib->StackLimit);
+        if (lo < limit || lo >= hi)
             return found;
         for (uintptr_t slot = lo; slot + 4 <= hi && found.size() < 40; slot += 4)
         {
@@ -261,12 +279,12 @@ namespace
 
     std::string ThreadName()
     {
-        DWORD id = GetCurrentThreadId();
+        DWORD id = SubjectTid();
         if (id == ScriptRunner::GameThreadId())
             return "главный поток игры (скрипты, отрисовка, модлоадер, Lua, CEF)";
         PWSTR desc = nullptr;
         std::string name;
-        if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &desc)) && desc && *desc)
+        if (SUCCEEDED(GetThreadDescription(SubjectThread(), &desc)) && desc && *desc)
         {
             int n = WideCharToMultiByte(CP_UTF8, 0, desc, -1, nullptr, 0, nullptr, nullptr);
             name.resize(n > 0 ? n - 1 : 0);
@@ -300,7 +318,7 @@ namespace
         HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE)
             return;
-        MINIDUMP_EXCEPTION_INFORMATION mei = { GetCurrentThreadId(), info, FALSE };
+        MINIDUMP_EXCEPTION_INFORMATION mei = { SubjectTid(), info, FALSE };
         MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), h,
                           static_cast<MINIDUMP_TYPE>(MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo |
                                                      MiniDumpWithUnloadedModules | MiniDumpWithProcessThreadData),
@@ -316,7 +334,7 @@ namespace
         r << "=== Cossacks 3 Modloader — отчёт о сбое ===\n";
         r << "Время:        " << Stamp("%04d-%02d-%02d %02d:%02d:%02d") << "\n";
         r << "Сборка:       " << __DATE__ << " " << __TIME__ << "\n";
-        r << "Поток:        " << GetCurrentThreadId() << " — " << ThreadName() << "\n";
+        r << "Поток:        " << SubjectTid() << " — " << ThreadName() << "\n";
         {
             // Для "out of memory": игра 32-битная, кончается адресное пространство. Без выделений из кучи.
             char mem[512];
@@ -342,9 +360,9 @@ namespace
                               "              тогда на экране будет окно \"External exception\"/\"Access violation\"\n");
 
             r << "\n--- Что делал модлоадер в этом потоке (снаружи внутрь) ---\n";
-            if (t_scopes.empty())
+            if (Scopes().empty())
                 r << "  (ничего из отмеченного — сбой в коде игры или стороннего модуля)\n";
-            for (const std::string& s : t_scopes)
+            for (const std::string& s : Scopes())
                 r << "  > " << s << "\n";
 
             r << "\n--- Стек вызовов ---\n";
@@ -372,7 +390,7 @@ namespace
         {
             r << "Причина:      " << (reason ? reason : "?") << "\n";
             r << "\n--- Что делал модлоадер в этом потоке ---\n";
-            for (const std::string& s : t_scopes)
+            for (const std::string& s : Scopes())
                 r << "  > " << s << "\n";
         }
 
@@ -448,6 +466,63 @@ namespace
         return txt.string();
     }
 
+    // Переполнение стека: на упавшем потоке остаётся страница-другая — SymInitialize и запись дампа на ней не
+    // уместятся, и отчёта не будет (именно так пропал отчёт о бесконечной рекурсии оконных процедур). Поэтому всё
+    // — отчёт, дамп, строка в журнале — делает новый поток со своим стеком, а упавший поток ждёт его, ничего
+    // не выделяя: задание лежит в статическом объекте.
+    struct FreshStackJob
+    {
+        EXCEPTION_POINTERS* info = nullptr;
+        bool unhandled = false;
+        uintptr_t where = 0;
+        DWORD tid = 0;
+        uintptr_t stackBase = 0, stackLimit = 0;
+        const std::vector<std::string>* scopes = nullptr;
+    };
+    FreshStackJob g_fresh;
+    std::atomic<bool> g_freshBusy = false;
+
+    DWORD WINAPI FreshStackMain(LPVOID)
+    {
+        t_inHandler = true; // исключения самого отчёта не разбираем
+        t_subject.tid = g_fresh.tid;
+        t_subject.thread = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, g_fresh.tid);
+        t_subject.stackBase = g_fresh.stackBase;
+        t_subject.stackLimit = g_fresh.stackLimit;
+        t_subject.scopes = g_fresh.scopes;
+        std::string path = Report(g_fresh.info, nullptr, g_fresh.unhandled);
+        if (g_fresh.unhandled)
+            LOG_ERROR("FATAL %08X STACK_OVERFLOW — the game is closing, report: %s",
+                      static_cast<unsigned>(g_fresh.info->ExceptionRecord->ExceptionCode), path.c_str());
+        else
+            LOG_ERROR("CRASH %08X STACK_OVERFLOW at %s — report: %s",
+                      static_cast<unsigned>(g_fresh.info->ExceptionRecord->ExceptionCode),
+                      Describe(g_fresh.where).c_str(), path.c_str());
+        if (t_subject.thread)
+            CloseHandle(t_subject.thread);
+        return 0;
+    }
+
+    void ReportOnFreshStack(EXCEPTION_POINTERS* info, bool unhandled, uintptr_t where)
+    {
+        if (g_freshBusy.exchange(true))
+            return;
+        NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+        g_fresh.info = info;
+        g_fresh.unhandled = unhandled;
+        g_fresh.where = where;
+        g_fresh.tid = GetCurrentThreadId();
+        g_fresh.stackBase = reinterpret_cast<uintptr_t>(tib->StackBase);
+        g_fresh.stackLimit = reinterpret_cast<uintptr_t>(tib->StackLimit);
+        g_fresh.scopes = &t_scopes; // лежит в TLS упавшего потока, он стоит и не меняет её
+        if (HANDLE h = CreateThread(nullptr, 2 << 20, FreshStackMain, nullptr, 0, nullptr))
+        {
+            WaitForSingleObject(h, 30000);
+            CloseHandle(h);
+        }
+        g_freshBusy = false;
+    }
+
     LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
     {
         DWORD code = info->ExceptionRecord->ExceptionCode;
@@ -467,6 +542,12 @@ namespace
         }
 
         t_inHandler = true;
+        if (code == EXCEPTION_STACK_OVERFLOW)
+        {
+            ReportOnFreshStack(info, false, where);
+            t_inHandler = false;
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         std::string path = Report(info, nullptr, false);
         const Known* k = Find(code);
         LOG_ERROR("CRASH %08X %s at %s — report: %s", static_cast<unsigned>(code), k ? k->name : "",
@@ -477,7 +558,13 @@ namespace
 
     LONG WINAPI OnUnhandled(EXCEPTION_POINTERS* info)
     {
-        if (!t_inHandler)
+        if (!t_inHandler && info->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW)
+        {
+            t_inHandler = true;
+            ReportOnFreshStack(info, true, reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress));
+            t_inHandler = false;
+        }
+        else if (!t_inHandler)
         {
             t_inHandler = true;
             std::string path = Report(info, nullptr, true);

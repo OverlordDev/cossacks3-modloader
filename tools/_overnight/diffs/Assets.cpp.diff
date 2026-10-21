@@ -1,0 +1,19 @@
+--- step2/core/Assets.cpp	2026-10-08 21:33:23.787348900 +0300
++++ "../../Modloader For Cossacks 3/core/Assets.cpp"	2026-10-08 21:36:29.744881000 +0300
+@@ -299,6 +299,7 @@
+             return {};
+         }
+         int blocks = 0;
++        const int failedBefore = ScriptPatch::FailedBlocks(), builtinFailedBefore = ScriptPatch::FailedBlocks(true);
+         std::string builtin = ScriptPatch::Builtin(key);
+         if (!builtin.empty())
+             ScriptPatch::Apply(text, builtin, "modloader/" + key);
+@@ -311,6 +312,8 @@
+             blocks += n;
+             LOG_INFO("[patch] %s: %d block(s) from %s", key.c_str(), n, p.mod.c_str());
+         }
++        ScriptPatch::OnFileBuilt(key, !builtin.empty(), ScriptPatch::FailedBlocks() - failedBefore,
++                                 ScriptPatch::FailedBlocks(true) - builtinFailedBefore);
+ 
+         fs::path out = fs::path(g_gameDir) / L"modloader" / L"cache" / key;
+         std::error_code ec;

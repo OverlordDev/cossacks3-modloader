@@ -42,7 +42,7 @@ end
 -- поэтому подсказывать одно конкретное имя здесь нельзя.
 local known, hint = eventKnown("unit.dies")
 check(not known, "unit.dies не должно считаться известным")
-check(hint == "'unit.' has: damage, death, destroy, order, spawn",
+check(hint == "'unit.' has: damage, damage.guard, death, destroy, order, spawn",
       "unit.dies: ждали список группы, получили " .. tostring(hint))
 
 -- Незнакомая группа: сказать нечего.

@@ -89,11 +89,18 @@ function economy.add(player, res, amount)
     return true
 end
 
+-- Игровое время (секунды): одинаково на всех машинах. os.clock() здесь нельзя —
+-- это часы процесса, в сетевой партии сроки истекли бы в разное время (рассинхрон).
+local jobSeq = 0
+local function gnow()
+    return tonumber(native.GetGameTime()) or 0
+end
+
 local function ensureTick()
     if sub then return end
     sub = events.on("game.tick", function()
         if not game.isInGame() then return end
-        local now = os.clock()
+        local now = gnow()
         for id, j in pairs(jobs) do
             if now >= j.at then
                 jobs[id] = nil
@@ -122,8 +129,9 @@ function economy.produce(building, unitSid, opts)
             return false, "not enough " .. res
         end
     end
-    local id = "eco" .. tostring(os.clock())
-    jobs[id] = { at = os.clock() + num(opts.time or 10, "time"), building = building,
+    jobSeq = jobSeq + 1
+    local id = "eco" .. tostring(jobSeq)
+    jobs[id] = { at = gnow() + num(opts.time or 10, "time"), building = building,
                  unit = unitSid, amount = opts.amount or 1, onDone = opts.onDone }
     ensureTick()
     return true, id

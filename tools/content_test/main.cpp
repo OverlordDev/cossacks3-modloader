@@ -32,6 +32,7 @@ namespace Console
     void Warn(const char* fmt, ...) { va_list ap; va_start(ap, fmt); Out("WARN", fmt, ap); va_end(ap); }
     void Error(const char* fmt, ...) { va_list ap; va_start(ap, fmt); Out("ERROR", fmt, ap); va_end(ap); }
     void Print(const char* fmt, ...) { va_list ap; va_start(ap, fmt); std::vprintf(fmt, ap); std::printf("\n"); va_end(ap); }
+    void Note(const char* fmt, ...) { va_list ap; va_start(ap, fmt); Out("note", fmt, ap); va_end(ap); }
     bool Dev() { return false; }
     void Dev(const char*, ...) {}
 }

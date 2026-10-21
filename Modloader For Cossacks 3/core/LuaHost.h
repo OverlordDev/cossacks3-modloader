@@ -19,6 +19,16 @@ namespace LuaHost
     // То же, но синхронно и с ответом: результат в JSON ("null", если ничего не вернули).
     // Только из главного потока игры. ok = false — ошибка, тогда в out текст ошибки.
     std::string EvalJson(const std::string& code, bool* ok);
+
+    // Вызов функции api по имени (api_call из api/90_call.lua) с аргументами из JSON-массива — вход для
+    // страниц CEF (game.api): исполнять присланный текст как Lua не нужно. Имя уже проверено WebUi по белому
+    // списку. Результат — JSON первого значения. Только из главного потока игры; ok = false — ошибка (в out текст).
+    std::string CallApiJson(const std::string& name, const std::string& argsJson, bool* ok);
+
+    // ui.rpc (api/83_uirpc.lua): сообщение страницы. kind: "call" — метод, "event" — событие, "reply" — ответ
+    // страницы на ui.rpc.call (argJson = {id, ok, v|e}). Зовёт ui.rpc._dispatch; ok = true — результат в JSON,
+    // иначе в возврате текст ошибки. Только из главного потока игры.
+    std::string RpcDispatch(const std::string& kind, const std::string& name, const std::string& argJson, bool* ok);
     void PrintMods();
 
     // Сообщение мода из сети (Net::Receiver). Главный поток игры.
@@ -29,6 +39,10 @@ namespace LuaHost
 
     // Бинды клиентских скриптов; active — окно игры активно и меню модлоадера закрыто. Каждый кадр.
     void PollInput(bool active);
+
+    // Каждый кадр (не только в партии): зовёт audio._frame(dt) из api/72_audio.lua, если он есть.
+    // Нужен для того, что должно жить и в меню: музыка, затухания, события окончания голосов.
+    void OnFrame();
 
     // Для меню модов (главный поток игры).
     enum class ModStatus { Loaded, Error, Disabled };

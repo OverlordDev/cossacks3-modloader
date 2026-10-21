@@ -122,6 +122,10 @@ events.on("unit.death", function(event, handle, basename) ... end)
 | страницы | `web.open("web/menu.html")`, `web.passthrough(true)` (HUD), в JS — `game.api("buildings.info", h)` |
 | сеть | `net.send("имя", данные)`, `net.on("имя", fn)`, `net.broadcast(...)` |
 | натив движка | `native.GetCurrentMouseWorldCoord()` (список — `GAME_API.md`) |
+| ИИ-бот на игрока | `bot.create(player, {doctrine="rusher"})`, `bot.attachAll{}` — командир сам строит, нападает, обороняется (`AI.md`) |
+| звук и музыка | `audio.define(...)`, `audio.emitAt(name, x, y, z)`, `audio.music.define/auto` — свои файлы или синтез, адаптивная музыка (`AUDIO.md`) |
+| кинокамера | `cine.path(...)`/`cine.play`, `cine.director.start{style="battle"}`, `cine.killcam{}`, `cine.photo.shot(name)` (`CINE.md`) |
+| свой сервер лобби | `lobby.start{port=31523, auth="open"}`, `lobby.connect("192.168.1.5")`, `lobby.players()`, `lobby.say(text)` (`LOBBY.md`) |
 | удобный вывод | `show(таблица)` в консоли |
 | данные в сейве | `savedata.set(ключ, таблица)`, `savedata.get(ключ)`, событие `save.loaded` |
 
@@ -216,6 +220,8 @@ unit {
   список сражений — `game/var/battles.cfg`, его модлоадер и дополняет.
 - Своя модель здания/декора: `model { file = "models/house.glb", osm = "data/actors/.../x.osm", texture = "data/materials/.../x.dds" }` —
   модлоадер сам делает из `.glb` (экспорт glTF Binary из Blender) модель и текстуру игры. Подробно — AI_MODDING_REFERENCE.md §6а.
+- **Свой персонаж с анимациями (Blender, Mixamo, Sketchfab) — пошагово: [CHARACTERS.md](CHARACTERS.md);** заготовка мода одной
+  командой: `python tools/newunit.py hero.glb`.
 - Юнит со своим скелетом и анимацией: `unit { ..., model = { file = "models/x.glb", playercolor = true } }`; здание с
   вращающейся или движущейся деталью — часть `anim` в `.glb` для `model {}`. Подробно — там же (раздел «Анимированные
   модели»); проверка без игры — `python tools/anim_test/run.py`.

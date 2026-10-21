@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  ModHub — каталог и установка модов с GitHub.
+
+  Безопасность страницы. У страницы с диска есть мост к Lua с правами консоли (game.lua), поэтому всё, что
+  пришло из интернета (названия, описания, README, заметки к релизам), показывается ТОЛЬКО как текст: во всём
+  коде нет innerHTML — узлы строятся через createElement/textContent (проверяет tools/hub_test/web_check.py).
+  Запрет ниже — второй слой защиты: никакой внешний скрипт, ни одного встроенного, картинки только с GitHub.
+-->
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src file:; style-src file: 'unsafe-inline'; font-src file: data:;
+               img-src file: data: https://raw.githubusercontent.com https://*.githubusercontent.com https://github.com;
+               connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'">
+<title>ModHub</title>
+<link rel="stylesheet" href="hub.css">
+</head>
+<body>
+<div id="backdrop"></div>
+<div id="shell" role="application" aria-label="ModHub">
+  <header id="top">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M16 2 4 8v9c0 7 5 12 12 13 7-1 12-6 12-13V8L16 2z" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="M10 15l4 4 8-8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div class="brand-text"><b>ModHub</b><small id="brand-sub"></small></div>
+    </div>
+    <nav id="tabs" role="tablist"></nav>
+    <div class="top-actions">
+      <button id="btn-refresh" class="icon" title="refresh"><span class="spin-box">&#x21BB;</span></button>
+      <button id="btn-lang" class="icon txt" title="language">RU</button>
+      <button id="btn-close" class="icon" title="close">&#x2715;</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main id="body">
+    <section id="view-catalog" class="view">
+      <div class="toolbar">
+        <div class="search"><input id="q" type="search" autocomplete="off" spellcheck="false"></div>
+        <div id="trust-chips" class="chips"></div>
+        <select id="sort"></select>
+        <div class="bylink">
+          <input id="link" type="text" autocomplete="off" spellcheck="false">
+          <button id="btn-link" class="btn"></button>
+        </div>
+      </div>
+      <div id="status-chips" class="chips small"></div>
+      <div id="tag-chips" class="chips small"></div>
+      <div id="offline" class="notice offline" role="status" hidden></div>
+      <div id="notice" class="notice" hidden></div>
+      <div id="grid" class="grid"></div>
+      <div id="empty" class="empty" hidden></div>
+    </section>
+
+    <section id="view-installed" class="view" hidden>
+      <div class="toolbar">
+        <div class="search"><input id="inst-q" type="search" autocomplete="off" spellcheck="false"></div>
+        <div id="inst-chips" class="chips"></div>
+      </div>
+      <div id="problems" class="problems" hidden></div>
+      <div id="installed" class="list"></div>
+      <div id="installed-empty" class="empty" hidden></div>
+    </section>
+
+    <section id="view-profiles" class="view" hidden>
+      <div id="profiles" class="profiles settings"></div>
+    </section>
+
+    <section id="view-order" class="view" hidden>
+      <div id="order" class="order settings"></div>
+    </section>
+
+    <section id="view-settings" class="view" hidden>
+      <div id="settings" class="settings"></div>
+    </section>
+  </main>
+
+  <footer id="foot">
+    <span id="foot-left"></span>
+    <span id="foot-right"></span>
+  </footer>
+
+  <aside id="drawer" hidden aria-live="polite"></aside>
+</div>
+
+<div id="modal-layer" hidden></div>
+<div id="toasts" aria-live="polite"></div>
+
+<script src="i18n.js"></script>
+<script src="markdown.js"></script>
+<script src="hub.js"></script>
+</body>
+</html>
